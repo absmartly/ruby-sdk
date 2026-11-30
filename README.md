@@ -17,7 +17,7 @@ bundle add absmartly-sdk --version "~> 1.4"
 If bundler is not being used to manage dependencies, install the gem by executing:
 
 ```bash
-gem install absmartly-sdk -v 1.4.0
+gem install absmartly-sdk -v 1.5.0
 ```
 
 ## Getting Started
