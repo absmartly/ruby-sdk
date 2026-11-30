@@ -43,25 +43,31 @@ RSpec.describe "JavaScript SDK parity" do
         expect(Hashing.to_utf8(cesu.force_encoding("UTF-8")).bytes).to eq(bytes)
       end
 
-      it "hashes #{value.inspect} in another encoding from its own bytes, as in v1.3.0" do
-        utf16 = value.encode("UTF-16LE")
-        expect(Hashing.hash_unit(utf16)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(utf16.b)))
+      # 1.4.0 hashed a non-UTF-8 string's own bytes.
+      it "hashes #{value.inspect} the same from UTF-16 and from CESU-8 bytes" do
+        expect(Hashing.hash_unit(value.encode("UTF-16LE"))).to eq(hash)
+        expect(Hashing.hash_unit(value.encode("UTF-16BE"))).to eq(hash)
+        cesu = value.encode("UTF-16BE").unpack("n*").map { |u| [u].pack("U") }.join.b
+        expect(Hashing.hash_unit(cesu.force_encoding("UTF-8"))).to eq(hash)
       end
     end
 
     it "replaces a lone surrogate in a UTF-16 string with U+FFFD" do
       utf16 = "ab".encode("UTF-16LE") + [0xD83D].pack("v").force_encoding("UTF-16LE") + "cd".encode("UTF-16LE")
       expect(Hashing.to_utf8(utf16).bytes).to eq(lone_surrogate_bytes)
+      expect(Hashing.hash_unit(utf16)).to eq(lone_surrogate_hash)
     end
 
     it "replaces a lone surrogate encoded as UTF-8 bytes with a single U+FFFD" do
       wtf8 = "ab\xED\xA0\xBDcd".dup.force_encoding("UTF-8")
       expect(Hashing.to_utf8(wtf8).bytes).to eq(lone_surrogate_bytes)
-      expect(Hashing.base64_url_no_padding(Digest::MD5.digest(Hashing.to_utf8(wtf8).b))).to eq(lone_surrogate_hash)
+      expect(Hashing.hash_unit(wtf8)).to eq(lone_surrogate_hash)
     end
 
     it "replaces other invalid bytes with U+FFFD" do
-      expect(Hashing.to_utf8("a\xFFb".dup.force_encoding("UTF-8")).bytes).to eq([97, 239, 191, 189, 98])
+      invalid = "a\xFFb".dup.force_encoding("UTF-8")
+      expect(Hashing.to_utf8(invalid).bytes).to eq([97, 239, 191, 189, 98])
+      expect(Hashing.hash_unit(invalid)).to eq(Hashing.hash_unit("a\u{FFFD}b"))
     end
 
     it "assigns non-BMP units like the JavaScript VariantAssigner" do

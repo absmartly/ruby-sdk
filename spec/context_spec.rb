@@ -431,19 +431,20 @@ RSpec.describe Context do
     expect(context.get_units[:db_user_id]).to eq(125)
   end
 
-  it "numeric uid assigns and publishes like its to_s text, as in v1.3.0" do
+  # As the JavaScript SDK hashes a number's toFixed(0) text (1.5.0; 1.4.0 hashed Float#to_s).
+  it "numeric uid assigns and publishes like its toFixed(0) text, as in the JavaScript SDK" do
     make = lambda do |uid|
       config = ContextConfig.create
       config.set_units(units.merge(session_id: uid))
       create_context(data_future_ready, config: config)
     end
     numeric = make.call(125.75)
-    string = make.call("125.75")
+    string = make.call("126")
     %w[exp_test_ab exp_test_abc exp_test_fullon].each do |name|
       expect(numeric.treatment(name)).to eq(string.treatment(name))
     end
-    expect(VariantAssigner.new(125.0).key).to eq(VariantAssigner.new("125.0").key)
-    expect(VariantAssigner.new(125.75).key).to eq(VariantAssigner.new("125.75").key)
+    expect(VariantAssigner.new(125.0).key).to eq(VariantAssigner.new("125").key)
+    expect(VariantAssigner.new(125.75).key).to eq(VariantAssigner.new("126").key)
     expect(VariantAssigner.new(125).key).to eq(VariantAssigner.new("125").key)
   end
 
