@@ -2,6 +2,7 @@
 
 # Fiber.current and Fiber#alive? before Ruby 3.1.
 require "fiber"
+require "set"
 require_relative "hashing"
 require_relative "type_utils"
 require_relative "variant_assigner"
@@ -13,6 +14,7 @@ require_relative "json/attribute"
 require_relative "json/exposure"
 require_relative "json/publish_event"
 require_relative "json/goal_achievement"
+require_relative "absmartly/switchback"
 
 class Context
   # Immutable-by-convention snapshot swapped in with a single assignment so
@@ -28,6 +30,20 @@ class Context
   # After this many overtaken walks a read returns the default, exposing nothing.
   VARIABLE_WALK_ATTEMPTS = 3
   private_constant :VARIABLE_WALK_ATTEMPTS
+  SWITCHBACK = "switchback"
+  SWITCHBACK_KEY_SEPARATOR = "\u001f"
+  SWITCHBACK_RETAINED_PERIODS = 2
+  # The Collector's anchor bounds: hour aligned, in [0, 10000-01-01T00:00:00Z).
+  SWITCHBACK_ANCHOR_ALIGNMENT_MS = 3_600_000
+  SWITCHBACK_MAX_ANCHOR_MS = 253_402_300_800_000
+  # One switchback's cache slots, all created under one generation.
+  SwitchbackEpoch = Struct.new(:generation, :periods)
+  # Returned by a lookup that found a switchback but was given no clock
+  # reading: the caller reads the clock, outside the assignment lock, and
+  # looks it up again with that reading.
+  NEEDS_CLOCK = Object.new.freeze
+  private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
+                   :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :NEEDS_CLOCK
 
   attr_reader :pending_count
 
@@ -56,7 +72,9 @@ class Context
                 variable_parser, audience_matcher, application, environment)
 
     if data_future.success?
-      @state = build_state(data_future.data_future)
+      state = build_state(data_future.data_future)
+      prepare_switchbacks(state)
+      @state = state
       log_event(ContextEventLogger::EVENT_TYPE::READY, data_future.data_future)
     else
       set_data_failed(data_future.exception)
@@ -77,6 +95,7 @@ class Context
       if ready?
         failure = data_future.exception unless data_future.success?
       elsif state
+        prepare_switchbacks(state)
         @state = state
       else
         failure = data_future.exception
@@ -237,7 +256,7 @@ class Context
   def set_attribute(name, value)
     check_not_closed?
 
-    @attributes.push(Attribute.new(name, value, @clock.to_i))
+    @attributes.push(Attribute.new(name, value, now_millis))
     @attrs_seq += 1
   end
 
@@ -250,11 +269,18 @@ class Context
   def treatment(experiment_name)
     check_ready?(true)
 
+    # A switchback is resolved, and exposed, at one clock reading.
+    now = @switchbacks_active ? now_millis : nil
     while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
-      assignment = assignment(experiment_name)
+      assignment = assignment(experiment_name, now, true)
+      if assignment.equal?(NEEDS_CLOCK)
+        # A refresh installed the first switchback while this call waited.
+        now = now_millis
+        next
+      end
       # set_unit may evict it between the lookup and the exposure claim:
       # then it is resolved again, so the variant served is the one exposed.
-      return assignment.variant unless claim_and_queue_exposure(assignment, experiment_name) == :evicted
+      return assignment.variant unless claim_and_queue_exposure(assignment, experiment_name, now) == :evicted
     end
   end
 
@@ -262,6 +288,8 @@ class Context
   # or rule chose its variant. The holdouts covering it then expose once each,
   # in id order, from the arms pinned when the assignment was made, so a
   # refresh in between can't publish another holdout epoch (as in JS).
+  # A switchback the Collector records nothing for (no linked unit, an
+  # ineligible cluster, pre-anchor) exposes nothing.
   def queue_exposure(assignment)
     result = nil
     claim_and_queue_exposure(assignment) { |logged| result = logged }
@@ -356,7 +384,7 @@ class Context
     end
 
     achievement = GoalAchievement.new
-    achievement.achieved_at = @clock.to_i
+    achievement.achieved_at = now_millis
     achievement.name = goal_name
     achievement.properties = properties.nil? ? nil : properties.dup
 
@@ -387,6 +415,7 @@ class Context
       # refresh was in flight no longer leaves the context failed.
       Thread.handle_interrupt(Object => :never) do
         @ready_mutex.synchronize do
+          prepare_switchbacks(state)
           @state = state
           @failed = false
           @data_failed = nil
@@ -440,8 +469,9 @@ class Context
     # takes to evict), and a no-unit split assignment whose unit has since
     # been set counts as stale; then nothing is queued and :evicted is
     # returned so the caller resolves it again. Returns nil otherwise, never
-    # the logger's result (that is passed to the block).
-    def claim_and_queue_exposure(assignment, experiment_name = nil)
+    # the logger's result (that is passed to the block). now is the reading
+    # that chose a switchback's period; its exposure is stamped with it.
+    def claim_and_queue_exposure(assignment, experiment_name = nil, now = nil)
       return if assignment.exposed
 
       claimed = false
@@ -467,7 +497,8 @@ class Context
                   # (a failed exposure left it cached): resolved again. A
                   # direct queue_exposure call queues what it is given.
                   elsif experiment_name.nil? ||
-                        (@assignment_cache[experiment_name.to_s].equal?(assignment) && !unit_now_set?(assignment))
+                        (@assignment_cache[assignment.switchback_key || experiment_name.to_s].equal?(assignment) &&
+                         !unit_now_set?(assignment))
                     @exposing[assignment] = Thread.current
                     claimed = true
                     :claimed
@@ -489,7 +520,7 @@ class Context
 
         # Only this assignment is claimed, without holding a lock over the
         # supplied clock; distinct nested or concurrent exposures can proceed.
-        exposed_at = @clock.to_i
+        exposed_at = assignment.switchback && !now.nil? ? now : now_millis
         exposure = nil
         holdout_exposures = nil
         @queue_mutex.synchronize do
@@ -504,7 +535,13 @@ class Context
             # override or rule chose its variant. The holdouts covering it then
             # expose once each, in id order, from the arms pinned when the
             # assignment was made (as in JS).
-            if !assignment.suppressed || assignment.overridden || assignment.rule_override
+            if assignment.switchback
+              # A switchback the Collector records nothing for exposes nothing.
+              unless assignment.switchback_silent
+                exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
+                (@switchback_exposures ||= {}.compare_by_identity)[exposure] = assignment
+              end
+            elsif !assignment.suppressed || assignment.overridden || assignment.rule_override
               exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
             end
             assignment.holdout_assignments&.each_with_index do |holdout_assignment, i|
@@ -615,6 +652,7 @@ class Context
         result = @publish_mutex.synchronize do
           exposures = achievements = nil
           sent = nil
+          switchback_exposures = nil
           event_count = 0
           # Failure installation and recovery both take this lock. Keep the
           # decision and snapshot together, but never hold it across publishing.
@@ -629,6 +667,7 @@ class Context
                 # grow by appending or are replaced whole, so a handler that
                 # mutates its payload can't change what is removed.
                 sent = [@exposures, exposures.size, @achievements, achievements.size]
+                switchback_exposures = @switchback_exposures&.dup
               end
             end
             failed_result
@@ -642,25 +681,27 @@ class Context
             next nil
           end
 
-          event = PublishEvent.new
-          event.hashed = true
-          event.published_at = @clock.to_i
-          event.units = @units.map do |key, value|
-            Unit.new(key.to_s, unit_hash(key, value))
-          end
-          event.exposures = exposures unless exposures.empty?
-          event.attributes = @attributes unless @attributes.empty?
-          event.goals = achievements unless achievements.empty?
-          # Like the JavaScript SDK, the publish event is logged once the batch is
-          # delivered; a failed delivery logs an error event instead.
-          begin
-            response = @event_handler.publish(self, event)
-          rescue StandardError => e
-            log_error(e)
-            raise
+          event = nil
+          if switchback_exposures.nil?
+            event = publish_event(now_millis, @units, @attributes, exposures, achievements)
+            # Like the JavaScript SDK, the publish event is logged once the batch is
+            # delivered; a failed delivery logs an error event instead.
+            begin
+              response = @event_handler.publish(self, event)
+            rescue StandardError => e
+              log_error(e)
+              raise
+            end
+          else
+            event, response = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent)
           end
 
-          if publish_failed?(response)
+          if event.nil?
+            # Each request was logged as it was delivered.
+            remove_published(sent)
+            Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
+            response
+          elsif publish_failed?(response)
             if response.is_a?(Exception)
               log_error(response)
             elsif response.respond_to?(:exception) && response.exception
@@ -708,6 +749,7 @@ class Context
       @queue_mutex.synchronize do
         @exposures = []
         @achievements = []
+        @switchback_exposures = nil
         @pending_count = 0
       end
       [true, sealing ? nil : @data_failed]
@@ -721,7 +763,159 @@ class Context
         @exposures.shift(exposure_count) if @exposures.equal?(exposures)
         @achievements.shift(achievement_count) if @achievements.equal?(achievements)
         @pending_count = @exposures.size + @achievements.size
+        forget_switchback_exposures
       end
+    end
+
+    # Removes the events of the delivered requests of a partly delivered
+    # switchback publish; the rest stay queued for the next attempt.
+    def remove_delivered((exposures, _, achievements, _), events)
+      sent = {}.compare_by_identity
+      events.each do |event|
+        event.exposures&.each { |e| sent[e] = true }
+        event.goals&.each { |g| sent[g] = true }
+      end
+      @queue_mutex.synchronize do
+        @exposures.reject! { |e| sent.key?(e) } if @exposures.equal?(exposures)
+        @achievements.reject! { |g| sent.key?(g) } if @achievements.equal?(achievements)
+        @pending_count = @exposures.size + @achievements.size
+        forget_switchback_exposures
+      end
+    end
+
+    # Drops the served state of switchback exposures no longer queued, so an
+    # ordinary publish returns to the single-request path. Caller holds
+    # @queue_mutex.
+    def forget_switchback_exposures
+      return if @switchback_exposures.nil?
+
+      queued = {}.compare_by_identity
+      @exposures.each { |e| queued[e] = true }
+      @switchback_exposures.delete_if { |e, _| !queued.key?(e) }
+      @switchback_exposures = nil if @switchback_exposures.empty?
+    end
+
+    # A publish body: hashed units, the attributes and the events. Its
+    # publishedAt is never before one of its events, which the Collector would
+    # reject with the whole batch, if the wall clock stepped back.
+    def publish_event(published_at, units, attributes, exposures, achievements)
+      event = PublishEvent.new
+      event.hashed = true
+      latest = published_at
+      i = 0
+      while i < exposures.length
+        latest = exposures[i].exposed_at if exposures[i].exposed_at > latest
+        i += 1
+      end
+      i = 0
+      while i < achievements.length
+        latest = achievements[i].achieved_at if achievements[i].achieved_at > latest
+        i += 1
+      end
+      event.published_at = latest
+      event.units = units.map do |key, value|
+        Unit.new(key.to_s, unit_hash(key.to_sym, value))
+      end
+      event.exposures = exposures unless exposures.empty?
+      event.attributes = attributes unless attributes.empty?
+      event.goals = achievements unless achievements.empty?
+      event
+    end
+
+    # Publishes a batch holding switchback exposures. The Collector resolves a
+    # switchback's serving unit and cluster again from the batch's units and
+    # attributes at exposedAt; an exposure the batch would credit to another
+    # unit or cluster (a later set_unit, an attribute set in its millisecond, a
+    # clock rewind) is sent in a request of its own, with the units and
+    # attributes its period read. Requests go in order and stop at the first
+    # failure. Returns [event, response]: the single request's event, or nil
+    # once more than one request was delivered (each logged as delivered);
+    # on a failure, the failed request's event and response.
+    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent)
+      published_at = now_millis
+      response = nil
+      # The batch body is the snapshot the exposures are checked against, so a
+      # set_unit or set_attribute racing this publish can't change it.
+      units = @units.dup
+      attributes = @attributes.dup
+      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
+      batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
+      events = []
+      unless batch_exposures.empty? && achievements.empty?
+        events << publish_event(published_at, units, attributes, batch_exposures, achievements)
+      end
+      separate&.each { |exposure, (served_units, served)| events << publish_event(published_at, served_units, served, [exposure], []) }
+
+      delivered = []
+      events.each do |event|
+        begin
+          response = @event_handler.publish(self, event)
+        rescue StandardError => e
+          log_error(e)
+          remove_delivered(sent, delivered) unless delivered.empty?
+          raise
+        end
+        if publish_failed?(response)
+          remove_delivered(sent, delivered) unless delivered.empty?
+          return [event, response]
+        end
+        return [event, response] if events.length == 1
+
+        log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+        delivered << event
+      end
+      [nil, response]
+    end
+
+    # exposure => [units, attributes] for each switchback exposure that the
+    # batch body would credit to another unit or cluster, or nil.
+    def separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
+      batch_units = units.transform_keys(&:to_s)
+      separate = nil
+      @assignment_mutex.synchronize do
+        exposures.each do |exposure|
+          assignment = switchback_exposures[exposure]
+          next if assignment.nil? || assignment.serving.status != Absmartly::Switchback::Serving::ELIGIBLE
+          next if served_at?(assignment, exposure.exposed_at, batch_units, attributes)
+
+          payload = served_payload(assignment, exposure.exposed_at)
+          (separate ||= {}.compare_by_identity)[exposure] = payload unless payload.nil?
+        end
+      end
+      separate
+    end
+
+    # The units and the attributes set by the slot's read. Should a clock
+    # rewind leave the attributes the read selected after exposedAt, those are
+    # sent stamped at exposedAt instead.
+    def served_payload(assignment, exposed_at)
+      units = assignment.serving_units
+      read = assignment.serving_attributes
+      return [units, read] if served_at?(assignment, exposed_at, units, read)
+
+      selected = assignment.switchback_entry.switchback_source_paths.filter_map do |path|
+        latest_attribute(path.root_key, assignment.serving_read_at, read)
+      end.to_set
+      # Attributes that are not cluster sources are kept as they are. Of the
+      # cluster-source attributes only those the read selected stay, stamped no
+      # later than exposedAt, so a later value of the same name can't win.
+      roots = assignment.switchback_entry.switchback_source_paths.map(&:root_key)
+      clamped = read.filter_map do |a|
+        if selected.include?(a)
+          a.set_at > exposed_at ? Attribute.new(a.name, a.value, exposed_at) : a
+        elsif !roots.include?(a.name.to_s.strip)
+          a
+        end
+      end
+      served_at?(assignment, exposed_at, units, clamped) ? [units, clamped] : nil
+    end
+
+    # Whether the Collector, resolving the cluster from these units and
+    # attributes at the exposure's instant, finds the one the slot served.
+    def served_at?(assignment, at, units, attributes)
+      view = resolve_switchback_serving(assignment.switchback_entry, at, units, attributes)
+      slot = assignment.serving
+      view.status == slot.status && view.unit_type == slot.unit_type && view.cluster_key == slot.cluster_key
     end
 
     def take_close_pending
@@ -791,6 +985,21 @@ class Context
       @pending_count += 1
       @exposures.push(exposure)
       exposure
+    end
+
+    # Epoch milliseconds, as the Collector reads every timestamp. A clock that
+    # responds to call is read on every call; a Time (or its ISO 8601 text) is
+    # a fixed instant, and an Integer is taken as milliseconds already.
+    def now_millis
+      clock = @clock
+      if clock.respond_to?(:call)
+        clock.call
+      elsif clock.is_a?(Time)
+        # Cached: the cached read path must not allocate.
+        @fixed_millis ||= (clock.to_r * 1000).floor
+      else
+        clock.to_i
+      end
     end
 
     def check_not_closed?
@@ -884,6 +1093,12 @@ class Context
       @assignment_mutex.synchronize do
         exposing = @queue_mutex.synchronize { @exposing.dup }
         @assignment_cache.delete_if do |_name, assignment|
+          # A switchback resolved before any linked unit was set is resolved
+          # again; unless overridden it published nothing, so even an exposed one.
+          if assignment.switchback && assignment.serving.status == Absmartly::Switchback::Serving::ABSENT
+            next !assignment.overridden || !assignment.exposed
+          end
+
           assignment.unit_type.to_s == unit_type && !assignment.exposed && missing_unit?(assignment) &&
             !exposing.key?(assignment)
         end
@@ -969,7 +1184,7 @@ class Context
       (@holdout_assignments ||= {})[key] = assignment
     end
 
-    def audience_matches(entry, assignment)
+    def audience_matches(entry, assignment, unit_type = entry.data.unit_type)
       experiment = entry.data
       key = entry.rule_key
       cached_key = assignment.rule_key || NO_RULES
@@ -991,7 +1206,7 @@ class Context
           # the no-unit variant stays, so a unit arriving can't switch it.
           pinned_missing = assignment.rule_missing_unit && exposed_or_exposing?(assignment)
           rule_attrs = matcher_attributes(rule_matcher)
-          rule = resolve_rule(entry, rule_attrs, pinned_missing)
+          rule = resolve_rule(entry, rule_attrs, pinned_missing, unit_type)
           return false if rule&.first != assignment.rule_variant
 
           assignment.rule_missing_unit = rule ? rule.last : false
@@ -1027,7 +1242,8 @@ class Context
     # Returns [variant, missing_unit], or nil to fall back to normal
     # assignment (as JS and Java do for an out-of-range variant or a split
     # without one percentage per variant).
-    def resolve_rule(entry, attrs, unit_pinned_missing)
+    # A switchback's split rule randomizes over its serving unit (unit_type).
+    def resolve_rule(entry, attrs, unit_pinned_missing, unit_type = entry.data.unit_type)
       experiment = entry.data
       return nil if entry.rules.nil?
 
@@ -1040,7 +1256,6 @@ class Context
       end
       return nil if action.split.length != variant_count
 
-      unit_type = experiment.unit_type
       uid = unit_type.nil? || unit_pinned_missing ? nil : @units[unit_type.to_sym]
       return [experiment.full_on_variant || 0, true] if uid.nil?
 
@@ -1052,16 +1267,35 @@ class Context
     # new as the previous one: a read that started before a refresh can't
     # overwrite assignments (or holdout arms) already built from newer data,
     # which would reset their exposed flag and expose them again.
-    def assignment(experiment_name)
-      @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state) }
+    # now is the caller's clock reading, so a switchback's period, its cluster
+    # attributes and its exposure's exposedAt all agree; without one, the
+    # clock is read once a switchback is found, unless needs_clock: then
+    # NEEDS_CLOCK is returned, so the caller exposes at the reading it takes.
+    def assignment(experiment_name, now = nil, needs_clock = false)
+      while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
+        assignment = @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) }
+        return assignment if needs_clock || !assignment.equal?(NEEDS_CLOCK)
+
+        now = now_millis
+      end
     end
 
-    def cached_or_new_assignment(experiment_name, state)
-      assignment = @assignment_cache[experiment_name.to_s]
+    # Returns NEEDS_CLOCK for a switchback when now is nil.
+    def cached_or_new_assignment(experiment_name, state, now = nil)
       exp_key = experiment_name.to_s.to_sym
       custom = @cassignments[exp_key]
       override = @overrides[exp_key]
       experiment = experiment(experiment_name.to_s, state)
+      if @switchbacks_active
+        if !experiment.nil? && experiment.switchback
+          return NEEDS_CLOCK if now.nil?
+
+          return switchback_assignment(experiment_name.to_s, experiment, custom, override, now)
+        end
+
+        drop_switchback_epoch(experiment_name.to_s)
+      end
+      assignment = @assignment_cache[experiment_name.to_s]
 
       # Built from the empty snapshot of a failed context that a refresh has
       # since recovered with the experiment: resolved again against the
@@ -1217,13 +1451,23 @@ class Context
     def resolve_variable_value(key, default_value, expose)
       key = key.to_s.to_sym
       winner = nil
+      now = nil
       attempts = 0
       while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
         return default_value if attempts >= VARIABLE_WALK_ATTEMPTS
 
         attempts += 1
         state = @state
-        winner = variable_assignment(key, expose, state)
+        # Read once per walk, so every switchback it resolves shares a reading.
+        now = @switchbacks_active ? now_millis : nil if now.nil?
+        winner = variable_assignment(key, expose, state, now)
+        if winner.equal?(NEEDS_CLOCK)
+          # A refresh installed the first switchback during the walk: it
+          # starts again at the reading taken now.
+          attempts -= 1
+          now = now_millis
+          next
+        end
         visited = nil
         winner, visited = winner if winner.is_a?(Array)
         # A refresh, even one from a holdout's logger, restarts the walk.
@@ -1240,7 +1484,7 @@ class Context
         break if winner.nil? || !expose || winner.exposed
         # The unit was set in between, so the walk may now pick another
         # candidate: it starts again, as java-sdk's settleExposure does.
-        break unless claim_and_queue_exposure(winner, winner.name) == :evicted
+        break unless claim_and_queue_exposure(winner, winner.name, now) == :evicted
       end
       return default_value if winner.nil? || winner.variables.nil? || !winner.variables.key?(key)
 
@@ -1250,7 +1494,7 @@ class Context
     # Returns the winner, or, when exposing and a visited candidate still has
     # a holdout to expose, [winner, those candidates] (only then allocated);
     # the caller exposes them once the walk stands.
-    def variable_assignment(key, expose, state = @state)
+    def variable_assignment(key, expose, state = @state, now = nil)
       candidates = state.index_variables[key]
       return nil if candidates.nil?
 
@@ -1261,7 +1505,8 @@ class Context
       while i < candidates.length
         # Resolved from the state current under the assignment lock, so a read
         # that a refresh overtook can't reinstall an old assignment.
-        assignment = assignment(candidates[i].data.name)
+        assignment = assignment(candidates[i].data.name, now, true)
+        return NEEDS_CLOCK if assignment.equal?(NEEDS_CLOCK)
         # As in java-sdk, visited candidates' holdouts precede the winner's exposure.
         if expose && !assignment.holdout_assignments.nil? &&
            (!assignment.exposed || assignment.overridden) && holdouts_pending?(assignment)
@@ -1333,7 +1578,7 @@ class Context
       # Checked again under the lock; this keeps warm reads off the clock and lock.
       return if holdout_assignments.all? { |holdout_assignment| holdout_assignment.nil? || holdout_assignment.exposed }
 
-      exposed_at = @clock.to_i
+      exposed_at = now_millis
       holdout_exposures = nil
       @queue_mutex.synchronize do
         check_not_closed?
@@ -1475,7 +1720,17 @@ class Context
           end
           experiment_variables.unconditional = experiment_variables.rule_key.equal?(NO_RULES) &&
                                                (experiment.audience.nil? || experiment.audience.empty?)
-          holdout_ids = experiment.holdout_ids unless holdouts_by_id.empty? || !experiment.respond_to?(:holdout_ids)
+          # Holdouts never apply to a switchback.
+          if experiment.respond_to?(:randomization_type) && experiment.randomization_type == SWITCHBACK
+            clusters = experiment.switchback_clusters
+            experiment_variables.switchback = true
+            experiment_variables.switchback_grid = switchback_grid(experiment)
+            experiment_variables.switchback_source_types = Absmartly::Switchback::Serving.source_types(clusters)
+            experiment_variables.switchback_source_paths = Absmartly::Switchback::Serving.source_paths(clusters)
+            experiment_variables.switchback_source_roots = experiment_variables.switchback_source_paths&.to_set(&:root_key)&.freeze
+          end
+          holdout_ids = experiment.holdout_ids unless holdouts_by_id.empty? || experiment_variables.switchback ||
+                                                      !experiment.respond_to?(:holdout_ids)
           if holdout_ids.is_a?(Array) && !holdout_ids.empty?
             holdouts = holdout_ids.filter_map { |id| holdouts_by_id[holdout_id(id)] }.uniq.sort_by { |h| holdout_id(h.id) }
             experiment_variables.holdouts = holdouts unless holdouts.empty?
@@ -1533,6 +1788,327 @@ class Context
       State.new(data, index, index_variables, custom_fields)
     end
 
+    # Called right before state is installed, under the readiness lock (or
+    # from the constructor): a switchback keeps its generation while it is
+    # unchanged (see assign_switchback_generations).
+    def prepare_switchbacks(state)
+      assign_switchback_generations(state.index, @state.index)
+      # Set before the state, and kept once a switchback was installed: its
+      # epochs must still be dropped.
+      @switchbacks_active ||= state.index.each_value.any?(&:switchback)
+    end
+
+    # A switchback keeps its generation while its previous definition was a
+    # switchback with the same identity; otherwise it gets a fresh one, so its
+    # cached slots are dropped on its next resolution (an epoch change).
+    def assign_switchback_generations(index, previous_index)
+      index.each do |name, installed|
+        next unless installed.switchback
+
+        previous = previous_index[name]
+        installed.switchback_generation = if same_switchback_identity?(previous, installed)
+          previous.switchback_generation
+        else
+          @switchback_generation += 1
+        end
+      end
+    end
+
+    # id, iteration, the ordered cluster map, the allow-list, startAt,
+    # periodMs and design, plus unitType when either side takes the legacy
+    # path. Seed, split and the analysis-only fields are not identity.
+    def same_switchback_identity?(previous, installed)
+      return false if previous.nil? || !previous.switchback
+
+      a = previous.data
+      b = installed.data
+      a.id == b.id && a.iteration == b.iteration && previous.switchback_grid == installed.switchback_grid &&
+        ((!previous.switchback_source_paths.nil? && !installed.switchback_source_paths.nil?) ||
+         a.unit_type == b.unit_type)
+    end
+
+    def switchback_grid(experiment)
+      [Experiment.ordered_clusters(experiment.switchback_clusters), experiment.switchback_cluster_values,
+       experiment.switchback_start_at, experiment.switchback_period_ms, experiment.switchback_design_type]
+    end
+
+    # Whether the Collector can serve the schedule: an hour-aligned start in
+    # [0, 10000-01-01), used as served, a period > 0 and at least two arms.
+    def switchback_schedule_servable?(experiment)
+      start_at = experiment.switchback_start_at
+      period_ms = experiment.switchback_period_ms
+      start_at.is_a?(Integer) && start_at >= 0 && start_at < SWITCHBACK_MAX_ANCHOR_MS &&
+        (start_at % SWITCHBACK_ANCHOR_ALIGNMENT_MS).zero? &&
+        period_ms.is_a?(Integer) && period_ms > 0 &&
+        experiment.split.is_a?(Array) && experiment.split.length >= 2
+    end
+
+    # floor((now - startAt) / periodMs), or nil before the start, for an
+    # unservable schedule and on the legacy path.
+    def switchback_period(entry, now)
+      return nil if entry.switchback_source_paths.nil? || !switchback_schedule_servable?(entry.data)
+
+      start_at = entry.data.switchback_start_at
+      now < start_at ? nil : (now - start_at).div(entry.data.switchback_period_ms)
+    end
+
+    def switchback_seed(experiment)
+      ((experiment.seed_hi || 0) << 32) | ((experiment.seed_lo || 0) & 0xffffffff)
+    end
+
+    # The Collector's switchbackServing at now. A missing, empty or unreadable
+    # cluster map takes the legacy path.
+    # units maps unit type names to uids and attributes is the attribute list
+    # read, so a publish can resolve the cluster again from its own payload.
+    def resolve_switchback_serving(entry, now, units = @units.transform_keys(&:to_s), attributes = @attributes)
+      if entry.switchback_source_paths.nil?
+        return Absmartly::Switchback::Serving.legacy(entry.data.unit_type, units)
+      end
+
+      Absmartly::Switchback::Serving.resolve(entry.switchback_source_types, entry.switchback_source_paths,
+                                             entry.data.switchback_cluster_values, units) do |path|
+        attribute = latest_attribute(path.root_key, now, attributes)
+        attribute.nil? ? nil : path.resolve_attribute(attribute.value)
+      end
+    end
+
+    # The attributes set so far, with the value of each cluster source copied,
+    # so a caller that later changes the object it set can't change the
+    # cluster the slot served or the body its exposure is published with.
+    def serving_snapshot(entry)
+      roots = entry.switchback_source_roots
+      return @attributes.dup if roots.nil?
+
+      @attributes.map do |attribute|
+        next attribute unless roots.include?(attribute.name.to_s.strip)
+
+        Attribute.new(attribute.name, copy_attribute_value(attribute.value), attribute.set_at)
+      end.freeze
+    end
+
+    # A String, Array or Hash is copied with dup, so a subclass and a default
+    # proc are kept; a shared or cyclic part is copied once. Values are
+    # replaced in place, never through []=, so a subclass that rewrites keys
+    # is copied as is. Nesting deeper than a cluster path reads, and a value
+    # that dup does not copy or whose copy raises, are kept as they are.
+    def copy_attribute_value(value, copies = {}.compare_by_identity, depth = 0)
+      return value unless value.is_a?(String) || value.is_a?(Array) || value.is_a?(Hash)
+      return value if value.frozen? && value.is_a?(String)
+      return copies[value] if copies.key?(value)
+      return value if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH
+
+      copy = value.dup
+      return value if copy.equal?(value) || copy.frozen?
+
+      copies[value] = copy
+      if copy.is_a?(Array)
+        copy.map! { |item| copy_attribute_value(item, copies, depth + 1) }
+      elsif copy.is_a?(Hash)
+        copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1) }
+      end
+      copy
+    rescue StandardError
+      copies[value] = value
+    end
+
+    # The attribute the Collector records with an exposure at now: among those
+    # set at or before now with that (trimmed) name, the latest setAt, and on a
+    # tie the one set last. System attributes are never read.
+    def latest_attribute(name, now, attributes)
+      selected = nil
+      attributes.each do |attribute|
+        next unless attribute.set_at <= now && attribute.name.to_s.strip == name
+        selected = attribute if selected.nil? || attribute.set_at >= selected.set_at
+      end
+      selected
+    end
+
+    # Port of java-sdk's switchback branch of getAssignment. Each period has
+    # its own slot; the bare-name slot serves before the anchor and for an
+    # unservable schedule. Caller holds @assignment_mutex.
+    def switchback_assignment(name, entry, custom, override, now)
+      epoch = @switchback_epochs[name]
+      drop_switchback_epoch(name) if !epoch.nil? && epoch.generation != entry.switchback_generation
+
+      period = switchback_period(entry, now)
+      cache_key = period.nil? ? name : "#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"
+      cached = @assignment_cache[cache_key]
+      cached = nil unless cached.nil? || cached.switchback
+      return cached if !cached.nil? && switchback_assignment_current?(cached, entry, custom, override)
+
+      # The serving unit and cluster key are read once per slot.
+      serving = cached&.serving
+      read_at = cached&.serving_read_at
+      units = cached&.serving_units
+      attributes = cached&.serving_attributes
+      if serving.nil? || serving.status == Absmartly::Switchback::Serving::ABSENT
+        # The units and the attributes set so far, as the read sees them; an
+        # exposure that the final payload no longer resolves to this cluster is
+        # published with these.
+        units = @units.transform_keys(&:to_s).freeze
+        attributes = serving_snapshot(entry)
+        serving = resolve_switchback_serving(entry, now, units, attributes)
+        read_at = now
+      end
+
+      assignment = Assignment.new
+      assignment.name = name
+      assignment.eligible = true
+      assignment.custom_assignment = custom
+      assignment.switchback = true
+      assignment.serving = serving
+      assignment.serving_read_at = read_at
+      assignment.serving_units = units
+      assignment.serving_attributes = attributes
+      assignment.switchback_entry = entry
+      assignment.id = entry.data.id
+      if override.nil?
+        resolve_switchback(assignment, entry, serving, custom, period)
+      else
+        assignment.unit_type = serving.unit_type || switchback_fallback_unit_type(entry)
+        assignment.overridden = true
+        assignment.variant = override
+      end
+
+      variants = entry.data.variants
+      if !variants.nil? && assignment.variant >= 0 && assignment.variant < variants.length
+        assignment.variables = entry.variables[assignment.variant] || {}
+      end
+
+      assignment.switchback_key = cache_key
+      @assignment_cache[cache_key] = assignment
+      retain_switchback_period(name, entry, period)
+      assignment
+    end
+
+    # The Collector's order for an eligible cluster: rules (a split rule over
+    # the serving unit), audience, full-on, then, only with a current period,
+    # traffic on the serving unit's hash, custom assignment and the draw over
+    # the raw cluster key. Holdouts never apply.
+    def resolve_switchback(assignment, entry, serving, custom, period)
+      data = entry.data
+      assignment.iteration = data.iteration
+      assignment.traffic_split = data.traffic_split
+      assignment.full_on_variant = data.full_on_variant
+      assignment.rule_key = entry.rule_key
+      assignment.attrs_seq = @attrs_seq
+      assignment.variant = 0
+
+      if serving.status == Absmartly::Switchback::Serving::ABSENT
+        assignment.unit_type = switchback_fallback_unit_type(entry)
+        assignment.eligible = false
+        assignment.switchback_silent = true
+        return
+      end
+
+      assignment.unit_type = serving.unit_type
+      assignment.assigned = true
+      if serving.status == Absmartly::Switchback::Serving::INELIGIBLE
+        assignment.eligible = false
+        assignment.switchback_silent = true
+        return
+      end
+
+      rule_attrs = entry.rule_key.empty? ? nil : matcher_attributes(rule_matcher)
+      rule = rule_attrs.nil? ? nil : resolve_rule(entry, rule_attrs, false, serving.unit_type)
+      assignment.rule_variant = rule&.first
+      if rule
+        assignment.assigned = false
+        assignment.rule_override = true
+        assignment.rule_missing_unit = rule.last
+        assignment.variant = rule.first
+        return
+      end
+
+      if !data.audience.nil? && data.audience.size > 0
+        match = @audience_matcher.evaluate(data.audience, audience_attributes(rule_attrs))
+        assignment.audience_mismatch = true if match && !match.result
+      end
+      if data.audience_strict && assignment.audience_mismatch
+        assignment.assigned = false
+        return
+      end
+      if data.full_on_variant != 0
+        assignment.variant = data.full_on_variant
+        assignment.full_on = true
+        return
+      end
+      if period.nil?
+        assignment.eligible = false
+        assignment.switchback_silent = true
+        return
+      end
+
+      assigner = variant_assigner(serving.unit_type, serving.uid)
+      if assigner.assign(data.traffic_split, data.traffic_seed_hi, data.traffic_seed_lo) != 1
+        assignment.eligible = false
+        return
+      end
+      if !custom.nil?
+        assignment.variant = custom
+        assignment.custom = true
+        return
+      end
+      assignment.variant = Absmartly::Switchback::Assigner.assign(serving.cluster_key, period,
+                                                                  switchback_seed(data), data.split.length)
+    end
+
+    def switchback_assignment_current?(assignment, entry, custom, override)
+      return assignment.overridden && assignment.variant == override unless override.nil?
+      return false if assignment.overridden
+      return false unless assignment.rule_override || custom == assignment.custom_assignment
+
+      data = entry.data
+      return false unless data.id == assignment.id && data.iteration == assignment.iteration &&
+                          data.full_on_variant == assignment.full_on_variant &&
+                          data.traffic_split == assignment.traffic_split
+
+      # Only an eligible cluster consulted its rules and audience.
+      assignment.serving.status != Absmartly::Switchback::Serving::ELIGIBLE ||
+        (entry.unconditional && assignment.rule_key.equal?(NO_RULES)) ||
+        audience_matches(entry, assignment, assignment.unit_type)
+    end
+
+    # The unit a switchback with no serving unit is recorded under: the first
+    # linked type of a readable map, otherwise the declared unitType.
+    def switchback_fallback_unit_type(entry)
+      entry.switchback_source_paths.nil? ? entry.data.unit_type : entry.switchback_source_types[0]
+    end
+
+    # Drops every slot of an experiment's epoch once its definition is gone,
+    # no longer a switchback, or of another generation. Caller holds
+    # @assignment_mutex.
+    def drop_switchback_epoch(name)
+      epoch = @switchback_epochs.delete(name)
+      return if epoch.nil?
+
+      epoch.periods.each { |period| @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}") }
+      @assignment_cache.delete(name)
+    end
+
+    # At most SWITCHBACK_RETAINED_PERIODS period indices per experiment; the
+    # lowest one other than the period just installed is evicted.
+    def retain_switchback_period(name, entry, period)
+      epoch = (@switchback_epochs[name] ||= SwitchbackEpoch.new(entry.switchback_generation, []))
+      return if period.nil? || epoch.periods.include?(period)
+
+      epoch.periods.push(period).sort!
+      return if epoch.periods.length <= SWITCHBACK_RETAINED_PERIODS
+
+      evicted = epoch.periods[0] == period ? epoch.periods[1] : epoch.periods[0]
+      epoch.periods.delete(evicted)
+      @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{evicted}")
+    end
+
+    # Test seam: the cached slot of a switchback at the clock's current reading.
+    def switchback_resolution_for_test(name)
+      @assignment_mutex.synchronize do
+        entry = experiment(name)
+        period = entry.nil? || !entry.switchback ? nil : switchback_period(entry, now_millis)
+        @assignment_cache[period.nil? ? name : "#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"]
+      end
+    end
+
     # Collector IDs are integers; integral floats and canonical decimal text
     # are accepted too. Other text is ignored, even when identical on both sides.
     def holdout_id(id)
@@ -1576,8 +2152,13 @@ class Context
       @failed_marked = false
       @exposing = {}.compare_by_identity
       @exposure_condvar = ConditionVariable.new
+      @switchback_epochs = {}
+      @switchbacks_active = false
+      @switchback_generation = 0
+      @switchback_exposures = nil
       @assignments = {}
       @clock = clock.is_a?(String) ? Time.iso8601(clock) : clock
+      @fixed_millis = nil
       @publish_delay = config.publish_delay
       @refresh_interval = config.refresh_interval
       @event_handler = event_handler
@@ -1664,7 +2245,9 @@ class Assignment
                 :traffic_split, :variant, :assigned, :overridden, :eligible,
                 :full_on, :custom, :audience_mismatch, :variables, :exposed, :attrs_seq,
                 :rule_override, :rule_variant, :rule_missing_unit, :rule_key,
-                :suppressed, :holdouts, :matched_holdouts, :holdout_assignments, :holdout_arm_count
+                :suppressed, :holdouts, :matched_holdouts, :holdout_assignments, :holdout_arm_count,
+                :switchback, :serving, :switchback_silent, :custom_assignment, :switchback_key,
+                :serving_read_at, :switchback_entry, :serving_units, :serving_attributes
 
   def initialize
     @variant = 0
@@ -1682,6 +2265,9 @@ class Assignment
     @attrs_seq = 0
     @holdouts = nil
     @matched_holdouts = nil
+    @switchback = false
+    @switchback_silent = false
+    @switchback_key = nil
     # Private: set by the context on an assignment built from a failed load's
     # empty snapshot. Initialized so every assignment keeps one layout.
     @failed_snapshot = false
@@ -1689,7 +2275,9 @@ class Assignment
 end
 
 class ExperimentVariables
-  attr_accessor :data, :variables, :rules, :rule_key, :unconditional, :holdouts
+  attr_accessor :data, :variables, :rules, :rule_key, :unconditional, :holdouts,
+                :switchback, :switchback_source_types, :switchback_source_paths, :switchback_source_roots,
+                :switchback_generation, :switchback_grid
 
   # Every field is set up front so all instances share one object shape and
   # the cached read path's attribute reads stay monomorphic.
@@ -1700,6 +2288,12 @@ class ExperimentVariables
     @rule_key = nil
     @unconditional = nil
     @holdouts = nil
+    @switchback = false
+    @switchback_source_types = nil
+    @switchback_source_paths = nil
+    @switchback_source_roots = nil
+    @switchback_generation = nil
+    @switchback_grid = nil
   end
 end
 
