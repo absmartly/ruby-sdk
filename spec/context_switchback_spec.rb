@@ -1189,6 +1189,18 @@ module ContextSwitchbackSpec
       expect(published_exposures(context)).to eq([sb_exposure(1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 10, true, true)])
     end
 
+    # And back: losing the cluster map drops the served slot for a silent legacy control.
+    it "starts a new epoch when a switchback loses its cluster map" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      expect(context.treatment("exp_sb")).to eq(EXPECTED_2_ARMS[0])
+      expect(context.variable_value("sb.arm", -1)).to eq(EXPECTED_2_ARMS[0])
+
+      refresh_to(context, [switchback(switchbackClusters: nil)])
+      expect(context.treatment("exp_sb")).to eq(0)
+      expect(context.send(:switchback_resolution_for_test, "exp_sb").switchback_silent).to be(true)
+    end
+
     # An override with no serving unit is exposed under the declared unitType on the legacy path.
     it "exposes an override on a legacy switchback under the declared unitType" do
       context = create_context([switchback(1, "exp_missing_map", 2, HOUR, unitType: "user_id", switchbackClusters: nil),
