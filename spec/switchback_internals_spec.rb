@@ -78,7 +78,9 @@ module SwitchbackInternalsSpec
 
     it "rejects fewer than two arms" do
       expect { Assigner.assign("u", 0, 0, 1) }.to raise_error(ArgumentError)
-      expect { Assigner.fisher_yates_permutation(0, 0) }.to raise_error(ArgumentError)
+      expect { Assigner.fisher_yates_permutation(0, 0) }.to raise_error(ArgumentError, "arm_count must be >= 2, got 0")
+      expect { Assigner.assign("u", 0, 0, 2.0) }.to raise_error(ArgumentError)
+      expect(Assigner.fisher_yates_permutation(2, 0).sort).to eq([0, 1])
     end
 
     # The cycle is Java's floorDiv(period, arms) and the slot its floorMod, including negative
@@ -155,6 +157,11 @@ module SwitchbackInternalsSpec
                      "name" => "scalar" }
       expect(parse("geo/0/city").resolve(attributes)).to be_nil
       expect(parse("items/1/city").resolve(attributes)).to be_nil
+      # One past the end is out of range; an index into a map or a scalar reads nothing.
+      expect(parse("items/1/city").resolve({ "items" => [{ "city" => "a" }] })).to be_nil
+      expect(parse("items/0/city").resolve({ "items" => [{ "city" => "a" }] })).to eq("a")
+      expect(parse("items/0/x").resolve({ "items" => { 0 => { "x" => "map" } } })).to be_nil
+      expect(parse("items/0/x").resolve({ "items" => "abc" })).to be_nil
       expect(parse("name/x").resolve(attributes)).to be_nil
       expect(parse("missing/x").resolve(attributes)).to be_nil
       expect(parse("items/-0/city").resolve(attributes)).to eq("Lisbon")
@@ -180,11 +187,20 @@ module SwitchbackInternalsSpec
       # A value reached twice through siblings is not a cycle.
       shared = { "a" => "b" }
       expect(path.resolve_attribute({ "city" => "Porto", "x" => shared, "y" => shared })).to eq("Porto")
+      # Nor is one nested under itself without a back reference: a container is on the path only
+      # while it is being visited.
+      inner = { "z" => 1 }
+      expect(path.resolve_attribute({ "city" => "Porto", "x" => { "y" => inner }, "w" => [inner] })).to eq("Porto")
     end
 
     # Values are read through their JSON encoding, as the Collector reads the published
     # attribute: Symbol keys and values become strings, a Float stays a Float.
     it "reads values through their JSON encoding" do
+      # A scalar root is its own JSON value; a path below it reads nothing.
+      expect(parse("geo").resolve_attribute(17)).to eq(17)
+      expect(parse("geo").resolve_attribute(true)).to be(true)
+      expect(parse("geo").resolve_attribute(false)).to be(false)
+      expect(parse("geo/city").resolve_attribute(false)).to be_nil
       path = parse("geo/city")
       expect(path.resolve_attribute({ geo: :x, city: :Porto })).to eq("Porto")
       expect(path.resolve_attribute({ "city" => 3.0 })).to eq(3.0)
@@ -234,6 +250,17 @@ module SwitchbackInternalsSpec
       expect([serving.status, serving.unit_type, serving.cluster_key]).to eq([Serving::ELIGIBLE, "session_id", "s-1"])
     end
 
+    # A linked unit whose path gives no value is skipped, not taken as the key.
+    it "serves the next unit's value when an earlier linked unit has none" do
+      serving = resolve(%w[session_id user_id], %w[session_store user_store], nil,
+                        { "session_id" => "x1", "user_id" => "u1" }, { "session_store" => true, "user_store" => "s-2" })
+      expect([serving.status, serving.unit_type, serving.cluster_key]).to eq([Serving::ELIGIBLE, "user_id", "s-2"])
+      # A later linked unit without a value does not disagree with the one that serves.
+      later = resolve(%w[session_id user_id], %w[session_store user_store], nil,
+                      { "session_id" => "x1", "user_id" => "u1" }, { "session_store" => "s-1" })
+      expect([later.status, later.unit_type, later.cluster_key]).to eq([Serving::ELIGIBLE, "session_id", "s-1"])
+    end
+
     it "skips a unit without a value, and a disagreement is ineligible under the first unit" do
       skipped = resolve(%w[session_id user_id], %w[session_store user_store], nil,
                         { "session_id" => "x1", "user_id" => "u1" }, { "user_store" => "s-2" })
@@ -258,6 +285,8 @@ module SwitchbackInternalsSpec
       expect(Serving.allowed?("a", "a")).to be(false)
       # Scalars match their JSON text, as Jackson coerces them into java-sdk's String[].
       expect(Serving.allowed?([true], "true")).to be(true)
+      expect(Serving.allowed?([false], "false")).to be(true)
+      expect(Serving.allowed?([false], "true")).to be(false)
       expect(Serving.allowed?([1.5], "1.5")).to be(true)
       expect(Serving.allowed?([nil, { "a" => "a" }, ["a"], Float::NAN], "a")).to be(false)
       expect(Serving.allowed?([{ "a" => "a" }], '{"a"=>"a"}')).to be(false)

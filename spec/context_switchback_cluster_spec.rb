@@ -662,6 +662,28 @@ module ContextSwitchbackClusterSpec
       expect(context.pending_count).to eq(0)
     end
 
+    # A later request the collector rejects keeps only that request's events queued.
+    it "keeps only the rejected request's events after a later request fails" do
+      context = multi_request_context
+      publisher = context.send(:event_handler)
+      delivered = []
+      attempts = 0
+      allow(publisher).to receive(:publish) do |_ctx, event|
+        attempts += 1
+        next OpenStruct.new(success?: false, status: 503) if attempts == 2
+
+        delivered << event
+        OpenStruct.new(success?: true)
+      end
+      result = context.publish
+      expect(result.success?).to be(false)
+      expect(delivered.map { |e| e.goals&.map(&:name) }).to eq([["goal"]])
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(delivered.last.exposures.map(&:name)).to eq(["exp_sb"])
+      expect(context.pending_count).to eq(0)
+    end
+
     it "logs the error a raising publisher raises before it propagates, on both paths" do
       [false, true].each do |multi|
         context = multi ? multi_request_context : create_context(attribute_switchback("city"))

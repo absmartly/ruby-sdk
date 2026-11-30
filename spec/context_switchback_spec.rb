@@ -1176,6 +1176,19 @@ module ContextSwitchbackSpec
       expect(published_exposures(context)).to eq([sb_exposure(1, "exp_sb", 0, ANCHOR, true, false)])
     end
 
+    # Moving between the legacy path and a cluster map is an epoch change, even with the same
+    # unitType: the legacy slot (a silent ineligible control) is not kept for the cluster schedule.
+    it "starts a new epoch when a legacy switchback gains a cluster map" do
+      context = create_context([switchback(switchbackClusters: nil)])
+      clock.now = ANCHOR + 10
+      expect(context.treatment("exp_sb")).to eq(0)
+      expect(context.pending_count).to eq(0)
+
+      refresh_to(context, [switchback])
+      expect(context.treatment("exp_sb")).to eq(EXPECTED_2_ARMS[0])
+      expect(published_exposures(context)).to eq([sb_exposure(1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 10, true, true)])
+    end
+
     # An override with no serving unit is exposed under the declared unitType on the legacy path.
     it "exposes an override on a legacy switchback under the declared unitType" do
       context = create_context([switchback(1, "exp_missing_map", 2, HOUR, unitType: "user_id", switchbackClusters: nil),
@@ -1280,6 +1293,16 @@ module ContextSwitchbackSpec
 
     # An exposed override of a switchback without a linked unit is kept when a unit is set: it
     # published, so replacing it would publish the override again.
+    # Without a linked unit the slot is a silent ineligible control under the first linked type.
+    it "resolves a switchback without a linked unit to a silent ineligible control" do
+      context = create_context([switchback], units: { "user_id" => "u1" })
+      clock.now = ANCHOR + 10
+      expect(context.treatment("exp_sb")).to eq(0)
+      slot = context.send(:switchback_resolution_for_test, "exp_sb")
+      expect([slot.unit_type, slot.eligible, slot.switchback_silent, slot.assigned]).to eq([UNIT_TYPE, false, true, false])
+      expect(context.pending_count).to eq(0)
+    end
+
     it "keeps an exposed override when a linked unit is set later" do
       context = create_context([switchback], units: { "user_id" => "u1" }, overrides: { "exp_sb" => 1 })
       clock.now = ANCHOR + 10
@@ -1288,6 +1311,93 @@ module ContextSwitchbackSpec
       expect(context.treatment("exp_sb")).to eq(1)
       expect(context.pending_count).to eq(1)
       expect(published_exposures(context).map(&:unit)).to eq([UNIT_TYPE])
+    end
+
+    # An override equal to the variant a slot already serves still rebuilds it as an override, so
+    # its exposure is flagged overridden.
+    it "flags an override equal to the scheduled variant as overridden" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      scheduled = context.peek_treatment("exp_sb")
+      context.set_override("exp_sb", scheduled)
+      expect(context.treatment("exp_sb")).to eq(scheduled)
+      expect(published_exposures(context).map { |e| [e.variant, e.overridden] }).to eq([[scheduled, true]])
+    end
+
+    # Clearing an override serves the schedule again, within the same period.
+    it "serves the schedule again once an override is cleared" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      scheduled = context.peek_treatment("exp_sb")
+      context.set_override("exp_sb", 1 - scheduled)
+      expect(context.treatment("exp_sb")).to eq(1 - scheduled)
+      context.set_override("exp_sb", nil)
+      expect(context.treatment("exp_sb")).to eq(scheduled)
+    end
+
+    # An override outside the variants reads no variant's variables (Ruby's negative index would
+    # read the last one).
+    it "reads no variables for an override outside the variants" do
+      context = create_context([switchback], overrides: { "exp_sb" => -1 })
+      clock.now = ANCHOR + 10
+      expect(context.variable_value("sb.arm", "default")).to eq("default")
+      context = create_context([switchback], overrides: { "exp_sb" => 2 })
+      expect(context.variable_value("sb.arm", "default")).to eq("default")
+    end
+
+    # An empty audience is not evaluated, so a custom matcher never sees it.
+    it "does not evaluate an empty audience" do
+      matcher = Class.new(AudienceMatcher) do
+        def evaluate(audience, _attributes)
+          raise "evaluated #{audience.inspect}"
+        end
+      end.new(DefaultAudienceDeserializer.new)
+      context = create_context([switchback(audience: ""), unit_twin(switchback(2, "exp_unit", audience: ""))],
+                               audience_matcher: matcher)
+      clock.now = ANCHOR + 10
+      expect(context.treatment("exp_sb")).to eq(EXPECTED_2_ARMS[0])
+      expect { context.treatment("exp_unit") }.not_to raise_error
+    end
+
+    # With two experiments of one name the payload's last one is indexed; an earlier switchback of
+    # that name does not make it a switchback.
+    it "serves a later unit experiment that shares an earlier switchback's name as a unit experiment" do
+      context = create_context([switchback, unit_twin(switchback(fullOnVariant: 1))])
+      clock.now = ANCHOR + 10
+      expect(context.treatment("exp_sb")).to eq(1)
+      expect(context.instance_variable_get(:@switchbacks)).to be_nil
+    end
+
+    # A period copies a cluster source only to the depth a path can read; deeper parts are kept.
+    it "copies cluster source values only to the depth a path reads" do
+      max = Absmartly::Switchback::AttributePath::MAX_DEPTH
+      leaf = { "leaf" => "x" }
+      root = leaf
+      (max + 1).times { root = { "n" => root } }
+      originals = [root]
+      originals << originals.last["n"] while originals.last.key?("n")
+      context = create_context([switchback])
+      copy = context.send(:copy_attribute_value, root)
+      copies = [copy]
+      copies << copies.last["n"] while copies.last.key?("n")
+      expect(copies.length).to eq(originals.length)
+      # Depths 0..MAX_DEPTH are copies; the value at MAX_DEPTH + 1 is the caller's own.
+      (0..max).each { |depth| expect(copies[depth]).not_to equal(originals[depth]), depth.to_s }
+      expect(copies[max + 1]).to equal(originals[max + 1])
+      list = [[["x"]]]
+      expect(context.send(:copy_attribute_value, list)[0][0]).not_to equal(list[0][0])
+    end
+
+    # As in 1.4.0, reads raise once the context is closed, an exposed experiment included.
+    it "raises on treatment after close, for an exposed switchback and unit experiment too" do
+      context = create_context([switchback, unit_twin(switchback(2, "exp_unit"))])
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.treatment("exp_unit")
+      context.close
+      %w[exp_sb exp_unit].each do |name|
+        expect { context.treatment(name) }.to raise_error(IllegalStateException, "ABSmartly Context is closed")
+      end
     end
 
     # A peeked (unexposed) override of a switchback without a linked unit is resolved again once a

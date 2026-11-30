@@ -776,14 +776,14 @@ class Context
     # Removes the events of the delivered requests of a partly delivered
     # switchback publish; the rest stay queued for the next attempt.
     def remove_delivered((exposures, _, achievements, _), events)
-      sent = {}.compare_by_identity
+      sent = Set.new.compare_by_identity
       events.each do |event|
-        event.exposures&.each { |e| sent[e] = true }
-        event.goals&.each { |g| sent[g] = true }
+        event.exposures&.each { |e| sent << e }
+        event.goals&.each { |g| sent << g }
       end
       @queue_mutex.synchronize do
-        @exposures.reject! { |e| sent.key?(e) } if @exposures.equal?(exposures)
-        @achievements.reject! { |g| sent.key?(g) } if @achievements.equal?(achievements)
+        @exposures.reject! { |e| sent.include?(e) } if @exposures.equal?(exposures)
+        @achievements.reject! { |g| sent.include?(g) } if @achievements.equal?(achievements)
         @pending_count = @exposures.size + @achievements.size
         forget_switchback_exposures
       end
@@ -796,9 +796,9 @@ class Context
       switchback_exposures = @switchbacks&.exposures
       return if switchback_exposures.nil?
 
-      queued = {}.compare_by_identity
-      @exposures.each { |e| queued[e] = true }
-      switchback_exposures.delete_if { |e, _| !queued.key?(e) }
+      # compare_by_identity before adding: it would drop members added first.
+      queued = Set.new.compare_by_identity.merge(@exposures)
+      switchback_exposures.delete_if { |e, _| !queued.include?(e) }
       @switchbacks.exposures = nil if switchback_exposures.empty?
     end
 

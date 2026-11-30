@@ -64,6 +64,13 @@ RSpec.describe "JavaScript SDK parity" do
       expect(Hashing.hash_unit(wtf8)).to eq(lone_surrogate_hash)
     end
 
+    # Text tagged US-ASCII or binary is read as its UTF-8 bytes, CESU-8 pairs included.
+    it "hashes US-ASCII- and binary-tagged bytes as the UTF-8 text they hold" do
+      expect(Hashing.hash_unit("\xC3\xA9".dup.force_encoding("US-ASCII"))).to eq(Hashing.hash_unit("\u00E9"))
+      cesu = "\u{1F600}".encode("UTF-16BE").unpack("n*").map { |u| [u].pack("U") }.join.b
+      expect(Hashing.hash_unit(cesu)).to eq(Hashing.hash_unit("\u{1F600}"))
+    end
+
     it "replaces other invalid bytes with U+FFFD" do
       invalid = "a\xFFb".dup.force_encoding("UTF-8")
       expect(Hashing.to_utf8(invalid).bytes).to eq([97, 239, 191, 189, 98])
