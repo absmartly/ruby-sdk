@@ -16,8 +16,11 @@ class Hashing
   # numbers (BigDecimal, Rational) hash from to_s, as in v1.3.0. Text is
   # hashed as UTF-8, whatever its encoding (see to_utf8).
   def self.hash_unit(value)
-    unit = value.is_a?(Float) ? number_to_fixed0(value) : value
-    base64_url_no_padding(Digest::MD5.digest(to_utf8(unit).b))
+    unit = value.is_a?(Float) ? number_to_fixed0(value) : value.to_s
+    # ASCII text has the same bytes in UTF-8 and every ASCII-compatible
+    # encoding, so only other text is transcoded.
+    unit = to_utf8(unit) unless unit.ascii_only?
+    base64_url_no_padding(Digest::MD5.digest(unit.b))
   end
 
   # The text JavaScript's Number#toFixed(0) produces, which the JS SDK hashes

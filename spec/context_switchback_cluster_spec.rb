@@ -974,7 +974,7 @@ module ContextSwitchbackClusterSpec
       expect(logged.map(&:first)).to eq([ContextEventLogger::EVENT_TYPE::PUBLISH] * 2)
       expect(logged[0][1].goals.map(&:name)).to eq(["goal"])
       expect(logged[1][1].exposures.map(&:name)).to eq(["exp_sb"])
-      expect(context.instance_variable_get(:@switchback_exposures)).to be_nil
+      expect(context.instance_variable_get(:@switchbacks).exposures).to be_nil
       allow(context).to receive(:served_at?).and_call_original
       context.track("next")
       context.publish

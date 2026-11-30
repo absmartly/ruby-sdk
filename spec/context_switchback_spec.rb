@@ -440,9 +440,12 @@ module ContextSwitchbackSpec
           clock.now = ANCHOR + HOUR
           clock.next_read = ANCHOR + HOUR - 1
         end
-        expect(worker.value).to eq([EXPECTED_2_ARMS[0], []])
+        # A variable read's walk starts again on the refreshed data, at a reading of its own; the
+        # value and the exposure still come from that one reading.
+        arm, at = api == :variable_value ? [EXPECTED_2_ARMS[1], ANCHOR + HOUR] : [EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1]
+        expect(worker.value).to eq([arm, []])
         expect(EXPECTED_2_ARMS[0]).not_to eq(EXPECTED_2_ARMS[1])
-        expected = api == :peek_treatment ? [] : [sb_exposure(1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1, true, true)]
+        expected = api == :peek_treatment ? [] : [sb_exposure(1, "exp_sb", arm, at, true, true)]
         expect(published_exposures(context)).to eq(expected)
       end
     end
@@ -514,7 +517,7 @@ module ContextSwitchbackSpec
       refresh_to(context, [unit_twin(switchback(fullOnVariant: 1))])
       expect(context.treatment("exp_sb")).to eq(1)
       expect(context.pending_count).to eq(2)
-      expect(context.instance_variable_get(:@switchback_epochs)).to be_empty
+      expect(context.instance_variable_get(:@switchbacks).epochs).to be_empty
     end
 
     it "starts the grid when a refresh sets the start" do
@@ -1421,16 +1424,18 @@ module ContextSwitchbackCostSpec
       context.peek_variable_value("banner.border", 0)
       # Only the exposure itself reads the clock, once.
       expect(clock).to have_received(:call).once
-      %i[expose_assignment separate_switchback_exposures].each do |helper|
+      %i[publish_with_switchbacks separate_switchback_exposures switchback_assignment].each do |helper|
         allow(context).to receive(helper).and_call_original
       end
       context.treatment("exp_test_ab")
       context.peek_treatment("exp_test_ab")
       context.variable_value("banner.border", 0)
       context.publish
-      expect(context).not_to have_received(:expose_assignment)
+      expect(context).not_to have_received(:publish_with_switchbacks)
       expect(context).not_to have_received(:separate_switchback_exposures)
-      expect(context.instance_variable_get(:@switchback_epochs)).to be_empty
+      expect(context).not_to have_received(:switchback_assignment)
+      # No switchback state is allocated for a payload without one.
+      expect(context.instance_variable_get(:@switchbacks)).to be_nil
     end
   end
 end

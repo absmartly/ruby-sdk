@@ -20,6 +20,8 @@ class Context
   # Immutable-by-convention snapshot swapped in with a single assignment so
   # readers see either the complete old or the complete new state.
   State = Struct.new(:data, :index, :index_variables, :custom_fields)
+  # A State whose data has a switchback.
+  SwitchbackSnapshot = Class.new(State)
   NO_RULES = ""
   SEAL_FLUSH_PASSES = 2
   private_constant :SEAL_FLUSH_PASSES
@@ -38,12 +40,19 @@ class Context
   SWITCHBACK_MAX_ANCHOR_MS = 253_402_300_800_000
   # One switchback's cache slots, all created under one generation.
   SwitchbackEpoch = Struct.new(:generation, :periods)
-  # Returned by a lookup that found a switchback but was given no clock
-  # reading: the caller reads the clock, outside the assignment lock, and
-  # looks it up again with that reading.
-  NEEDS_CLOCK = Object.new.freeze
+  # A context's switchback state, created when the first switchback is
+  # installed, so contexts without switchbacks carry none of it: the epochs by
+  # experiment name, the last generation handed out, and the queued
+  # switchback exposures with the slot each was served from (exposures is
+  # guarded by @queue_mutex, the rest by @assignment_mutex).
+  SwitchbackState = Struct.new(:epochs, :generation, :exposures)
+  # A switchback experiment's linked unit types and cluster attribute paths
+  # (nil on the legacy path), their root attribute names, the cache
+  # generation and the schedule identity.
+  SwitchbackEntry = Struct.new(:source_types, :source_paths, :source_roots, :generation, :grid)
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
-                   :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :NEEDS_CLOCK
+                   :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
+                   :SwitchbackEntry, :SwitchbackSnapshot
 
   attr_reader :pending_count
 
@@ -270,14 +279,9 @@ class Context
     check_ready?(true)
 
     # A switchback is resolved, and exposed, at one clock reading.
-    now = @switchbacks_active ? now_millis : nil
+    now = @switchbacks ? now_millis : nil
     while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
-      assignment = assignment(experiment_name, now, true)
-      if assignment.equal?(NEEDS_CLOCK)
-        # A refresh installed the first switchback while this call waited.
-        now = now_millis
-        next
-      end
+      assignment = assignment(experiment_name, now)
       # set_unit may evict it between the lookup and the exposure claim:
       # then it is resolved again, so the variant served is the one exposed.
       return assignment.variant unless claim_and_queue_exposure(assignment, experiment_name, now) == :evicted
@@ -520,7 +524,9 @@ class Context
 
         # Only this assignment is claimed, without holding a lock over the
         # supplied clock; distinct nested or concurrent exposures can proceed.
-        exposed_at = assignment.switchback && !now.nil? ? now : now_millis
+        # A switchback looked up without a reading (see assignment) exposes
+        # at the reading its slot was resolved at.
+        exposed_at = assignment.switchback ? now || assignment.serving_read_at : now_millis
         exposure = nil
         holdout_exposures = nil
         @queue_mutex.synchronize do
@@ -539,7 +545,7 @@ class Context
               # A switchback the Collector records nothing for exposes nothing.
               unless assignment.switchback_silent
                 exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
-                (@switchback_exposures ||= {}.compare_by_identity)[exposure] = assignment
+                (@switchbacks.exposures ||= {}.compare_by_identity)[exposure] = assignment
               end
             elsif !assignment.suppressed || assignment.overridden || assignment.rule_override
               exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
@@ -667,7 +673,7 @@ class Context
                 # grow by appending or are replaced whole, so a handler that
                 # mutates its payload can't change what is removed.
                 sent = [@exposures, exposures.size, @achievements, achievements.size]
-                switchback_exposures = @switchback_exposures&.dup
+                switchback_exposures = @switchbacks&.exposures&.dup
               end
             end
             failed_result
@@ -749,7 +755,7 @@ class Context
       @queue_mutex.synchronize do
         @exposures = []
         @achievements = []
-        @switchback_exposures = nil
+        @switchbacks.exposures = nil unless @switchbacks.nil?
         @pending_count = 0
       end
       [true, sealing ? nil : @data_failed]
@@ -787,12 +793,13 @@ class Context
     # ordinary publish returns to the single-request path. Caller holds
     # @queue_mutex.
     def forget_switchback_exposures
-      return if @switchback_exposures.nil?
+      switchback_exposures = @switchbacks&.exposures
+      return if switchback_exposures.nil?
 
       queued = {}.compare_by_identity
       @exposures.each { |e| queued[e] = true }
-      @switchback_exposures.delete_if { |e, _| !queued.key?(e) }
-      @switchback_exposures = nil if @switchback_exposures.empty?
+      switchback_exposures.delete_if { |e, _| !queued.key?(e) }
+      @switchbacks.exposures = nil if switchback_exposures.empty?
     end
 
     # A publish body: hashed units, the attributes and the events. Its
@@ -893,13 +900,13 @@ class Context
       read = assignment.serving_attributes
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
-      selected = assignment.switchback_entry.switchback_source_paths.filter_map do |path|
+      selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
         latest_attribute(path.root_key, assignment.serving_read_at, read)
       end.to_set
       # Attributes that are not cluster sources are kept as they are. Of the
       # cluster-source attributes only those the read selected stay, stamped no
       # later than exposedAt, so a later value of the same name can't win.
-      roots = assignment.switchback_entry.switchback_source_paths.map(&:root_key)
+      roots = assignment.switchback_entry.switchback.source_paths.map(&:root_key)
       clamped = read.filter_map do |a|
         if selected.include?(a)
           a.set_at > exposed_at ? Attribute.new(a.name, a.value, exposed_at) : a
@@ -1269,26 +1276,24 @@ class Context
     # which would reset their exposed flag and expose them again.
     # now is the caller's clock reading, so a switchback's period, its cluster
     # attributes and its exposure's exposedAt all agree; without one, the
-    # clock is read once a switchback is found, unless needs_clock: then
-    # NEEDS_CLOCK is returned, so the caller exposes at the reading it takes.
-    def assignment(experiment_name, now = nil, needs_clock = false)
-      while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
-        assignment = @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) }
-        return assignment if needs_clock || !assignment.equal?(NEEDS_CLOCK)
-
-        now = now_millis
-      end
+    # clock is read, outside the lock, once a switchback is found (a refresh
+    # installed the first switchback while the caller read no clock); the
+    # slot keeps that reading, which its exposure is stamped with.
+    def assignment(experiment_name, now = nil)
+      @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) } ||
+        assignment(experiment_name, now_millis)
     end
 
-    # Returns NEEDS_CLOCK for a switchback when now is nil.
+    # nil for a switchback when now is nil.
     def cached_or_new_assignment(experiment_name, state, now = nil)
       exp_key = experiment_name.to_s.to_sym
       custom = @cassignments[exp_key]
       override = @overrides[exp_key]
-      experiment = experiment(experiment_name.to_s, state)
-      if @switchbacks_active
+      # The index is keyed as experiment() keys it; exp_key is that key already.
+      experiment = state.index[exp_key]
+      if @switchbacks
         if !experiment.nil? && experiment.switchback
-          return NEEDS_CLOCK if now.nil?
+          return nil if now.nil?
 
           return switchback_assignment(experiment_name.to_s, experiment, custom, override, now)
         end
@@ -1451,23 +1456,16 @@ class Context
     def resolve_variable_value(key, default_value, expose)
       key = key.to_s.to_sym
       winner = nil
-      now = nil
       attempts = 0
       while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
         return default_value if attempts >= VARIABLE_WALK_ATTEMPTS
 
         attempts += 1
         state = @state
-        # Read once per walk, so every switchback it resolves shares a reading.
-        now = @switchbacks_active ? now_millis : nil if now.nil?
+        # Read once per walk, so every switchback it resolves shares a reading
+        # (a refresh that installs the first switchback restarts the walk).
+        now = @switchbacks ? now_millis : nil
         winner = variable_assignment(key, expose, state, now)
-        if winner.equal?(NEEDS_CLOCK)
-          # A refresh installed the first switchback during the walk: it
-          # starts again at the reading taken now.
-          attempts -= 1
-          now = now_millis
-          next
-        end
         visited = nil
         winner, visited = winner if winner.is_a?(Array)
         # A refresh, even one from a holdout's logger, restarts the walk.
@@ -1505,8 +1503,7 @@ class Context
       while i < candidates.length
         # Resolved from the state current under the assignment lock, so a read
         # that a refresh overtook can't reinstall an old assignment.
-        assignment = assignment(candidates[i].data.name, now, true)
-        return NEEDS_CLOCK if assignment.equal?(NEEDS_CLOCK)
+        assignment = assignment(candidates[i].data.name, now)
         # As in java-sdk, visited candidates' holdouts precede the winner's exposure.
         if expose && !assignment.holdout_assignments.nil? &&
            (!assignment.exposed || assignment.overridden) && holdouts_pending?(assignment)
@@ -1616,7 +1613,9 @@ class Context
     # building?), and the next build or wait drops one left behind.
     def build_state(data)
       thread = Thread.current
-      nested = build_state_on_stack?(1)
+      # Only this thread adds or removes its own entry, so without one now
+      # there is none under the lock either, and the stack walk is skipped.
+      nested = @building_threads.key?(thread) && build_state_on_stack?(1)
       registered = false
       begin
         Thread.handle_interrupt(Object => :never) do
@@ -1720,17 +1719,7 @@ class Context
           end
           experiment_variables.unconditional = experiment_variables.rule_key.equal?(NO_RULES) &&
                                                (experiment.audience.nil? || experiment.audience.empty?)
-          # Holdouts never apply to a switchback.
-          if experiment.respond_to?(:randomization_type) && experiment.randomization_type == SWITCHBACK
-            clusters = experiment.switchback_clusters
-            experiment_variables.switchback = true
-            experiment_variables.switchback_grid = switchback_grid(experiment)
-            experiment_variables.switchback_source_types = Absmartly::Switchback::Serving.source_types(clusters)
-            experiment_variables.switchback_source_paths = Absmartly::Switchback::Serving.source_paths(clusters)
-            experiment_variables.switchback_source_roots = experiment_variables.switchback_source_paths&.to_set(&:root_key)&.freeze
-          end
-          holdout_ids = experiment.holdout_ids unless holdouts_by_id.empty? || experiment_variables.switchback ||
-                                                      !experiment.respond_to?(:holdout_ids)
+          holdout_ids = experiment.holdout_ids unless holdouts_by_id.empty? || !experiment.respond_to?(:holdout_ids)
           if holdout_ids.is_a?(Array) && !holdout_ids.empty?
             holdouts = holdout_ids.filter_map { |id| holdouts_by_id[holdout_id(id)] }.uniq.sort_by { |h| holdout_id(h.id) }
             experiment_variables.holdouts = holdouts unless holdouts.empty?
@@ -1785,17 +1774,42 @@ class Context
         end
       end
 
-      State.new(data, index, index_variables, custom_fields)
+      state = State.new(data, index, index_variables, custom_fields)
+      mark_switchbacks(state)
+    end
+
+    # Marks each switchback experiment of a built snapshot; a snapshot with
+    # one becomes a SwitchbackSnapshot. Holdouts never apply to a switchback.
+    # A custom deserializer's data may predate switchbacks, so the field is
+    # optional.
+    def mark_switchbacks(state)
+      experiments = state.data&.experiments
+      return state if experiments.nil?
+
+      switchback_state = nil
+      experiments.each do |experiment|
+        next unless experiment.respond_to?(:randomization_type) && experiment.randomization_type == SWITCHBACK
+
+        entry = state.index[experiment.name.to_sym]
+        next if entry.nil? || !entry.data.equal?(experiment)
+
+        entry.switchback = switchback_entry(experiment)
+        entry.holdouts = nil
+        switchback_state ||= SwitchbackSnapshot.new(state.data, state.index, state.index_variables, state.custom_fields)
+      end
+      switchback_state || state
     end
 
     # Called right before state is installed, under the readiness lock (or
     # from the constructor): a switchback keeps its generation while it is
     # unchanged (see assign_switchback_generations).
     def prepare_switchbacks(state)
-      assign_switchback_generations(state.index, @state.index)
+      return if @switchbacks.nil? && !state.instance_of?(SwitchbackSnapshot)
+
       # Set before the state, and kept once a switchback was installed: its
       # epochs must still be dropped.
-      @switchbacks_active ||= state.index.each_value.any?(&:switchback)
+      @switchbacks ||= SwitchbackState.new({}, 0, nil)
+      assign_switchback_generations(state.index, @state.index)
     end
 
     # A switchback keeps its generation while its previous definition was a
@@ -1806,10 +1820,10 @@ class Context
         next unless installed.switchback
 
         previous = previous_index[name]
-        installed.switchback_generation = if same_switchback_identity?(previous, installed)
-          previous.switchback_generation
+        installed.switchback.generation = if same_switchback_identity?(previous, installed)
+          previous.switchback.generation
         else
-          @switchback_generation += 1
+          @switchbacks.generation += 1
         end
       end
     end
@@ -1822,9 +1836,16 @@ class Context
 
       a = previous.data
       b = installed.data
-      a.id == b.id && a.iteration == b.iteration && previous.switchback_grid == installed.switchback_grid &&
-        ((!previous.switchback_source_paths.nil? && !installed.switchback_source_paths.nil?) ||
+      a.id == b.id && a.iteration == b.iteration && previous.switchback.grid == installed.switchback.grid &&
+        ((!previous.switchback.source_paths.nil? && !installed.switchback.source_paths.nil?) ||
          a.unit_type == b.unit_type)
+    end
+
+    def switchback_entry(experiment)
+      clusters = experiment.switchback_clusters
+      paths = Absmartly::Switchback::Serving.source_paths(clusters)
+      SwitchbackEntry.new(Absmartly::Switchback::Serving.source_types(clusters), paths,
+                          paths&.to_set(&:root_key)&.freeze, nil, switchback_grid(experiment))
     end
 
     def switchback_grid(experiment)
@@ -1846,7 +1867,7 @@ class Context
     # floor((now - startAt) / periodMs), or nil before the start, for an
     # unservable schedule and on the legacy path.
     def switchback_period(entry, now)
-      return nil if entry.switchback_source_paths.nil? || !switchback_schedule_servable?(entry.data)
+      return nil if entry.switchback.source_paths.nil? || !switchback_schedule_servable?(entry.data)
 
       start_at = entry.data.switchback_start_at
       now < start_at ? nil : (now - start_at).div(entry.data.switchback_period_ms)
@@ -1861,11 +1882,11 @@ class Context
     # units maps unit type names to uids and attributes is the attribute list
     # read, so a publish can resolve the cluster again from its own payload.
     def resolve_switchback_serving(entry, now, units = @units.transform_keys(&:to_s), attributes = @attributes)
-      if entry.switchback_source_paths.nil?
+      if entry.switchback.source_paths.nil?
         return Absmartly::Switchback::Serving.legacy(entry.data.unit_type, units)
       end
 
-      Absmartly::Switchback::Serving.resolve(entry.switchback_source_types, entry.switchback_source_paths,
+      Absmartly::Switchback::Serving.resolve(entry.switchback.source_types, entry.switchback.source_paths,
                                              entry.data.switchback_cluster_values, units) do |path|
         attribute = latest_attribute(path.root_key, now, attributes)
         attribute.nil? ? nil : path.resolve_attribute(attribute.value)
@@ -1876,7 +1897,7 @@ class Context
     # so a caller that later changes the object it set can't change the
     # cluster the slot served or the body its exposure is published with.
     def serving_snapshot(entry)
-      roots = entry.switchback_source_roots
+      roots = entry.switchback.source_roots
       return @attributes.dup if roots.nil?
 
       @attributes.map do |attribute|
@@ -1927,8 +1948,8 @@ class Context
     # its own slot; the bare-name slot serves before the anchor and for an
     # unservable schedule. Caller holds @assignment_mutex.
     def switchback_assignment(name, entry, custom, override, now)
-      epoch = @switchback_epochs[name]
-      drop_switchback_epoch(name) if !epoch.nil? && epoch.generation != entry.switchback_generation
+      epoch = @switchbacks.epochs[name]
+      drop_switchback_epoch(name) if !epoch.nil? && epoch.generation != entry.switchback.generation
 
       period = switchback_period(entry, now)
       cache_key = period.nil? ? name : "#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"
@@ -2072,14 +2093,14 @@ class Context
     # The unit a switchback with no serving unit is recorded under: the first
     # linked type of a readable map, otherwise the declared unitType.
     def switchback_fallback_unit_type(entry)
-      entry.switchback_source_paths.nil? ? entry.data.unit_type : entry.switchback_source_types[0]
+      entry.switchback.source_paths.nil? ? entry.data.unit_type : entry.switchback.source_types[0]
     end
 
     # Drops every slot of an experiment's epoch once its definition is gone,
     # no longer a switchback, or of another generation. Caller holds
     # @assignment_mutex.
     def drop_switchback_epoch(name)
-      epoch = @switchback_epochs.delete(name)
+      epoch = @switchbacks.epochs.delete(name)
       return if epoch.nil?
 
       epoch.periods.each { |period| @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}") }
@@ -2089,7 +2110,7 @@ class Context
     # At most SWITCHBACK_RETAINED_PERIODS period indices per experiment; the
     # lowest one other than the period just installed is evicted.
     def retain_switchback_period(name, entry, period)
-      epoch = (@switchback_epochs[name] ||= SwitchbackEpoch.new(entry.switchback_generation, []))
+      epoch = (@switchbacks.epochs[name] ||= SwitchbackEpoch.new(entry.switchback.generation, []))
       return if period.nil? || epoch.periods.include?(period)
 
       epoch.periods.push(period).sort!
@@ -2152,10 +2173,7 @@ class Context
       @failed_marked = false
       @exposing = {}.compare_by_identity
       @exposure_condvar = ConditionVariable.new
-      @switchback_epochs = {}
-      @switchbacks_active = false
-      @switchback_generation = 0
-      @switchback_exposures = nil
+      @switchbacks = nil
       @assignments = {}
       @clock = clock.is_a?(String) ? Time.iso8601(clock) : clock
       @fixed_millis = nil
@@ -2275,9 +2293,8 @@ class Assignment
 end
 
 class ExperimentVariables
-  attr_accessor :data, :variables, :rules, :rule_key, :unconditional, :holdouts,
-                :switchback, :switchback_source_types, :switchback_source_paths, :switchback_source_roots,
-                :switchback_generation, :switchback_grid
+  # switchback is nil, or the SwitchbackEntry of a switchback experiment.
+  attr_accessor :data, :variables, :rules, :rule_key, :unconditional, :holdouts, :switchback
 
   # Every field is set up front so all instances share one object shape and
   # the cached read path's attribute reads stay monomorphic.
@@ -2288,12 +2305,7 @@ class ExperimentVariables
     @rule_key = nil
     @unconditional = nil
     @holdouts = nil
-    @switchback = false
-    @switchback_source_types = nil
-    @switchback_source_paths = nil
-    @switchback_source_roots = nil
-    @switchback_generation = nil
-    @switchback_grid = nil
+    @switchback = nil
   end
 end
 
