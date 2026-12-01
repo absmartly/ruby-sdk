@@ -83,6 +83,7 @@ client_config.endpoint = "https://your-company.absmartly.io/v1"
 client_config.api_key = "YOUR-API-KEY"
 client_config.application = "website"
 client_config.environment = "development"
+client_config.application_version = 1_000_003 # optional; a whole number, sent as X-Application-Version
 client_config.connect_timeout = 3.0
 client_config.connection_request_timeout = 3.0
 client_config.retry_interval = 0.5
@@ -111,6 +112,7 @@ sdk = ABSmartly.create(sdk_config)
 | timeout                    | `Integer`                         |  &#10060; | `3000`  | The connection and request timeout in milliseconds. Converted to seconds internally.                                                                                          |
 | retries                    | `Integer`                         |  &#10060; | `5`     | The maximum number of retries before giving up.                                                                                                                               |
 | context_event_logger       | `ContextEventLogger`              |  &#10060; | `nil`   | A `ContextEventLogger` instance implementing `handle_event(event, data)` to receive SDK events. See "Custom Event Logger" below.                                             |
+| application_version        | `Integer` or `String`             |  &#10060; | `nil`   | Your application's version, sent as the `X-Application-Version` header. The collector only accepts a whole number, so a value of 1 to 18 digits (e.g. `1000003` or `"1000003"`) is sent as is and anything else (`nil`, `"2.4.1"`) as `0`. Also `config.application_version` with `Absmartly.configure_client` or `ClientConfig`. |
 
 ## Creating a New Context
 

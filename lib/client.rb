@@ -10,6 +10,25 @@ require_relative "publish_error"
 class Client
   attr_accessor :url, :query, :headers, :http_client, :executor, :deserializer, :serializer
   attr_reader :data_future, :promise, :exception, :application, :environment
+  # The X-Application-Version value sent (see application_version_header).
+  attr_reader :application_version
+
+  # The collector reads X-Application-Version as a 64-bit integer and rejects
+  # any other value, so only a whole number of 1 to 18 digits is sent as is
+  # (an Integer, an integral Float as JavaScript's number text, or a String
+  # with surrounding spaces trimmed); anything else (nil, "2.4.1", -1, 1.5) is
+  # sent as "0", as the Java and JavaScript SDKs do.
+  APPLICATION_VERSION = /\A[0-9]{1,18}\z/.freeze
+  private_constant :APPLICATION_VERSION
+
+  def self.application_version_header(version)
+    text = case version
+           when Integer then version.to_s
+           when Float then version.to_i.to_s if version.finite? && version == version.floor
+           when String then version.strip
+           end
+    !text.nil? && APPLICATION_VERSION.match?(text) ? text : "0"
+  end
 
   def self.create(config, http_client = nil)
     Client.new(config, http_client || DefaultHttpClient.create(config.http_client_config))
@@ -32,6 +51,10 @@ class Client
     @http_client = http_client
     @application = application
     @environment = environment
+    # A config written before application_version existed may not define it.
+    @application_version = Client.application_version_header(
+      config.respond_to?(:application_version) ? config.application_version : nil
+    )
     @deserializer = config.context_data_deserializer
     @serializer = config.context_event_serializer
     @executor = config.executor
@@ -44,7 +67,7 @@ class Client
       "X-API-Key": api_key,
       "X-Application": application,
       "X-Environment": environment,
-      "X-Application-Version": "0",
+      "X-Application-Version": @application_version,
       "X-Agent": "absmartly-ruby-sdk/#{Absmartly::VERSION}"
     }
 
