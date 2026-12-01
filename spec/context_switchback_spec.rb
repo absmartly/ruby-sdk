@@ -1468,6 +1468,25 @@ module ContextSwitchbackSpec
       expect(context).not_to have_received(:switchback_grid)
     end
 
+    # Cluster paths are parsed once, when the data is installed; cached reads parse none.
+    it "parses no cluster path on a cached read" do
+      variants = [{ name: "A", config: '{"sb.k":0}' }, { name: "B", config: '{"sb.k":1}' }]
+      context = create_context([switchback(variants: variants)])
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.variable_value("sb.k", -1)
+      allow(Absmartly::Switchback::AttributePath).to receive(:parse_supported).and_call_original
+      allow(Absmartly::Switchback::AttributePath).to receive(:parse).and_call_original
+      10.times do
+        context.treatment("exp_sb")
+        context.peek_treatment("exp_sb")
+        context.variable_value("sb.k", -1)
+        context.peek_variable_value("sb.k", -1)
+      end
+      expect(Absmartly::Switchback::AttributePath).not_to have_received(:parse_supported)
+      expect(Absmartly::Switchback::AttributePath).not_to have_received(:parse)
+    end
+
     it "exposes once when many threads resolve the same period" do
       context = create_context([switchback])
       clock.now = ANCHOR + HOUR + 10
