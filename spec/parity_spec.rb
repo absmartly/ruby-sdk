@@ -64,6 +64,24 @@ RSpec.describe "JavaScript SDK parity" do
       expect(Hashing.hash_unit(wtf8)).to eq(lone_surrogate_hash)
     end
 
+    # Raw binary ids (a BINARY(16) column, a digest) are not text: they keep 1.4.0's raw-byte hash,
+    # so ids that differ in one byte never share a bucket.
+    it "hashes binary bytes that are not UTF-8 text from their own bytes" do
+      a = "\xFF\xFE\x01".b
+      b = "\xFE\xFF\x01".b
+      expect(Hashing.hash_unit(a)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(a)))
+      expect(Hashing.hash_unit(a)).not_to eq(Hashing.hash_unit(b))
+      rng = Random.new(7)
+      2_000.times do
+        x = rng.bytes(16).b
+        y = x.dup
+        y.setbyte(5, (y.getbyte(5) + 1) % 256)
+        expect(Hashing.hash_unit(x)).not_to eq(Hashing.hash_unit(y)), x.unpack1("H*")
+      end
+      # A lone surrogate written as bytes is still text, as JavaScript encodes it.
+      expect(Hashing.hash_unit("ab\xED\xA0\xBDcd".b)).to eq(lone_surrogate_hash)
+    end
+
     # Text tagged US-ASCII or binary is read as its UTF-8 bytes, CESU-8 pairs included.
     it "hashes US-ASCII- and binary-tagged bytes as the UTF-8 text they hold" do
       expect(Hashing.hash_unit("\xC3\xA9".dup.force_encoding("US-ASCII"))).to eq(Hashing.hash_unit("\u00E9"))

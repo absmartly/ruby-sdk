@@ -49,11 +49,15 @@ class Hashing
   # BMP become the standard 4-byte sequence and each lone surrogate becomes
   # U+FFFD, matching the JavaScript SDK's TextEncoder-based encoding. Strings in
   # another encoding (e.g. UTF-16) are transcoded; binary strings are read as
-  # UTF-8 bytes.
+  # UTF-8 bytes. A binary string that is not UTF-8 text even after joining
+  # CESU-8 pairs (raw bytes such as a BINARY(16) id or a digest) is hashed
+  # from its own bytes, as in 1.4.0: replacing each invalid byte with U+FFFD
+  # would give distinct byte ids one hash.
   def self.to_utf8(value)
     str = value.to_s
     if str.encoding == Encoding::UTF_8 || str.encoding == Encoding::BINARY || str.encoding == Encoding::US_ASCII
       return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+      return str.b if str.encoding == Encoding::BINARY && !utf8_text?(str)
 
       bytes = str.b
       bytes = bytes.gsub(ENCODED_SURROGATE_PAIR) do
@@ -67,4 +71,12 @@ class Hashing
       str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: REPLACEMENT)
     end
   end
+
+  # Whether binary bytes are UTF-8 text once CESU-8 surrogate pairs are
+  # joined (a lone surrogate counts as text, as JavaScript would encode it).
+  def self.utf8_text?(bytes)
+    joined = bytes.b.gsub(ENCODED_SURROGATE_PAIR, "\u{FFFD}".b).gsub(ENCODED_SURROGATE, "\u{FFFD}".b)
+    joined.force_encoding(Encoding::UTF_8).valid_encoding?
+  end
+  private_class_method :utf8_text?
 end

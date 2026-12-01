@@ -320,7 +320,7 @@ Experiments can define assignment rules on the Web Console. They are evaluated i
 - An `assign` rule gives a fixed variant.
 - A `split` rule randomizes the unit over its own percentages, e.g. `20/30/50`. While the experiment's unit is missing, it gives the full-on variant (0 for an experiment that is not full-on); once the unit is set, the rule is re-resolved unless that variant was already exposed.
 
-Rule conditions are audience expressions, so they can use your attributes, `application`, `environment` and the `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte` operators, e.g. `{"semver_gte": [{"var": "app_version"}, {"value": "2.4.0"}]}`.
+Rule conditions are audience expressions, so they can use your attributes, `application`, `environment` and the `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte` operators, e.g. `{"semver_gte": [{"var": "app_version"}, {"value": "2.4.0"}]}`. `contains` is an alias of `in` (`[haystack, needle]`: list membership, a substring of a string, a key of an object), e.g. `{"contains": [{"var": "tags"}, {"value": "beta"}]}`.
 
 ### Holdouts
 

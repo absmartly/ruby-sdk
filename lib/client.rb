@@ -22,11 +22,14 @@ class Client
   private_constant :APPLICATION_VERSION
 
   def self.application_version_header(version)
-    text = case version
-           when Integer then version.to_s
-           when Float then version.to_i.to_s if version.finite? && version == version.floor
-           when String then version.strip
-           end
+    text =
+      case version
+      when Integer then version.to_s
+      # JavaScript's String(number): the shortest round-trip digits, so 2**56
+      # is "72057594037927940" as the JavaScript SDK sends it.
+      when Float then version.to_s.to_r.to_i.to_s if version.finite? && version == version.floor
+      when String then version.strip
+      end
     !text.nil? && APPLICATION_VERSION.match?(text) ? text : "0"
   end
 
