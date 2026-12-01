@@ -882,29 +882,40 @@ class Context
       end
 
       done = []
-      events.each_with_index do |event, i|
-        begin
-          response = @event_handler.publish(self, event)
-        rescue StandardError => e
-          log_error(e)
-          remove_delivered(sent, done) unless done.empty?
-          raise
-        end
-        return [event, response] if events.length == 1
-
-        if publish_failed?(response)
-          unless drop_rejected
-            remove_delivered(sent, done) unless done.empty?
+      complete = false
+      begin
+        events.each_with_index do |event, i|
+          begin
+            response = @event_handler.publish(self, event)
+          rescue StandardError => e
+            log_error(e)
+            raise
+          end
+          if events.length == 1
+            complete = true
             return [event, response]
           end
 
-          log_publish_failure(response)
-        else
-          log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+          if publish_failed?(response)
+            return [event, response] unless drop_rejected
+
+            log_publish_failure(response)
+          else
+            log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+          end
+          done << members[i]
         end
-        done << members[i]
+        complete = true
+        [nil, response]
+      ensure
+        # A failure, an error or a cancellation (Timeout, Thread#kill) that
+        # stops the call keeps the requests already accepted (or, for close,
+        # dropped) out of the queue; the interrupted and unattempted ones stay
+        # queued. A completed call is dequeued whole by the caller.
+        unless complete || done.empty?
+          Thread.handle_interrupt(Object => :never) { remove_delivered(sent, done) }
+        end
       end
-      [nil, response]
     end
 
     # The attributes for a batch holding switchback exposures, with the value
@@ -915,8 +926,11 @@ class Context
         source_roots = assignment.switchback_entry.switchback.source_roots
         (roots ||= Set.new).merge(source_roots) unless source_roots.nil?
       end
-      return @attributes.dup if roots.nil?
+      roots.nil? ? @attributes.dup : attributes_copying(roots)
+    end
 
+    # The attributes, with the value of each one named in roots copied.
+    def attributes_copying(roots)
       @attributes.map do |attribute|
         next attribute unless roots.include?(attribute.name.to_s.strip)
 
@@ -939,7 +953,9 @@ class Context
     def separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_units = units.transform_keys(&:to_s)
       separate = nil
-      @assignment_mutex.synchronize do
+      # Not taken again when the caller already holds it: a custom audience
+      # matcher may publish from inside a read, as in 1.4.0.
+      with_assignment_lock_if(!@assignment_mutex.owned?) do
         exposures.each do |exposure|
           assignment = switchback_exposures[exposure]
           next if assignment.nil? || assignment.serving.status != Absmartly::Switchback::Serving::ELIGIBLE
@@ -2001,13 +2017,7 @@ class Context
     # cluster the slot served or the body its exposure is published with.
     def serving_snapshot(entry)
       roots = entry.switchback.source_roots
-      return @attributes.dup if roots.nil?
-
-      @attributes.map do |attribute|
-        next attribute unless roots.include?(attribute.name.to_s.strip)
-
-        Attribute.new(attribute.name, copy_attribute_value(attribute.value), attribute.set_at)
-      end.freeze
+      roots.nil? ? @attributes.dup : attributes_copying(roots).freeze
     end
 
     # A String, Array or Hash is copied with dup, so a subclass and a default

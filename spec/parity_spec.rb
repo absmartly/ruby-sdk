@@ -90,6 +90,28 @@ RSpec.describe "JavaScript SDK parity" do
       expect(Hashing.hash_unit("ab\xED\xA0\xBDcd".b)).to eq(lone_surrogate_hash)
     end
 
+    # A valid string in an encoding Ruby cannot convert to UTF-8 keeps 1.4.0's own-bytes hash, so
+    # a context with such a unit still publishes.
+    it "hashes a string Ruby has no UTF-8 converter for from its own bytes" do
+      uid = [0xe0].pack("C").force_encoding("Windows-1258")
+      expect(uid.valid_encoding?).to be(true)
+      expect(Hashing.hash_unit(uid)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(uid.b)))
+      config = ContextConfig.create
+      config.set_unit(:user_id, uid)
+      published = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) { |_c, e| published << e; OpenStruct.new(success?: true) }
+      json = '{"experiments":[]}'
+      data = DefaultContextDataDeserializer.new.deserialize(json, 0, json.length)
+      context = Context.create(Time.at(1_620_000_000), config, OpenStruct.new(data_future: data, success?: true), nil,
+                               publisher, nil, DefaultVariableParser.new,
+                               AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      context.track("goal1", nil)
+      context.publish
+      expect(published.length).to eq(1)
+      expect(published[0].units.map(&:uid)).to eq([Hashing.base64_url_no_padding(Digest::MD5.digest(uid.b))])
+    end
+
     # Text tagged US-ASCII or binary is read as its UTF-8 bytes, CESU-8 pairs included.
     it "hashes US-ASCII- and binary-tagged bytes as the UTF-8 text they hold" do
       expect(Hashing.hash_unit("\xC3\xA9".dup.force_encoding("US-ASCII"))).to eq(Hashing.hash_unit("\u00E9"))

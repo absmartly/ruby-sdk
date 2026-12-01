@@ -111,14 +111,15 @@ module ContextSwitchbackClusterSpec
     # Independent reference hashes, and the raw-key schedule of 123456789 as an Integer attribute.
     it "matches the independent reference for numeric uids and an integer cluster value" do
       schedule = [0, 2, 1, 0, 1, 2, 0, 1, 2, 2, 1, 0]
-      [[123_456_789, "JfnnlDI7RTiF9RgfG2JNCw"], [9_007_199_254_740_993, "OngwCmjeKhIQyeNybDy4eg"]].each do |uid, hash|
+      # MD5/base64url of the exact decimal text, computed outside Ruby. 2**53 + 1 is its own unit:
+      # the hash of 9007199254740992 is OngwCmjeKhIQyeNybDy4eg.
+      [[123_456_789, "JfnnlDI7RTiF9RgfG2JNCw"], [9_007_199_254_740_993, "Mi0eApcKLeqvZxra9OAmxw"]].each do |uid, hash|
         context = create_context(attribute_switchback("region"), units: { UNIT_TYPE => uid })
         clock.now = ANCHOR
         context.set_attribute("region", 123_456_789)
         event = expose_and_publish(context)
 
-        # Integer uids hash from their exact decimal text, so 2**53 + 1 is its own unit here.
-        expect(event.units[0].uid).to eq(uid == 123_456_789 ? hash : Hashing.hash_unit("9007199254740993"))
+        expect(event.units[0].uid).to eq(hash)
         expect(event.exposures).to eq([sb_exposure(schedule[0], ANCHOR, true, false)])
         expect(peek_schedule(context)).to eq(schedule)
       end

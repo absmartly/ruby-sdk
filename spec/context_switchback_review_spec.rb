@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 require "switchback_support"
+require "timeout"
 
-# Regressions for the CodeRabbit review of ruby-sdk#48 (head 76ca0d1).
+# Switchback publish, clock and identity edge cases: clock re-entry, cancelled and rejected
+# split publishes, checked cluster values and allow-list identity.
 module ContextSwitchbackReviewSpec
   RSpec.describe "Context switchbacks (review regressions)" do
     include SwitchbackSpecSupport
@@ -225,6 +227,47 @@ module ContextSwitchbackReviewSpec
       expect { context.close }.to raise_error("switchback request failed")
       expect(context.pending_count).to eq(1)
       expect(errors).to eq(["Publish failed (status=503)", "switchback request failed"])
+    end
+
+    # A split publish that a timeout cancels after its first request was accepted keeps that
+    # request's events out of the queue; only the interrupted request is retried.
+    it "does not resend an accepted request after a timeout cancels the next one" do
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        sent << [event.goals&.map(&:name), event.exposures&.map(&:name)]
+        sleep 5 if sent.length == 2
+        OpenStruct.new(success?: true)
+      end
+      context = split_publish_context(publisher)
+      expect { Timeout.timeout(0.5) { context.publish } }.to raise_error(Timeout::Error)
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(sent.map(&:first).compact.flatten).to eq(["goal"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    # A custom audience matcher that publishes from inside an ordinary read (holding the assignment
+    # lock) still publishes with a switchback exposure queued, as in 1.4.0.
+    it "publishes from an audience matcher callback with a switchback exposure queued" do
+      matcher = Class.new(AudienceMatcher) do
+        attr_accessor :context
+
+        def evaluate(audience, attributes)
+          context&.publish
+          super
+        end
+      end.new(DefaultAudienceDeserializer.new)
+      unit = unit_experiment(2, "exp_unit").merge(audience: '{"filter":[{"value":true}]}')
+      publisher = SwitchbackSpecSupport::Publisher.new
+      context = build_context(data_of([switchback, unit]), units: { UNIT_TYPE => UID },
+                                                           attributes: { "city" => "Lisboa" },
+                                                           audience_matcher: matcher, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      matcher.context = context
+      expect { context.treatment("exp_unit") }.not_to raise_error
+      expect(publisher.events.flat_map { |e| e.exposures || [] }.map(&:name)).to include("exp_sb")
     end
 
     # The request carries the cluster value its check saw, even if the caller changes the set

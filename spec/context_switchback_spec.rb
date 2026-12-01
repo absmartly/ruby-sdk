@@ -881,8 +881,7 @@ module ContextSwitchbackSpec
                                                               true, true)])
     end
 
-    # A switchback elsewhere in the payload makes the call read the clock up front.
-    # The exposing call's reading does not outlive the call: a later direct queue_exposure (a public
+    # An exposing call's reading does not outlive the call: a later direct queue_exposure (a public
     # method) stamps its own reading.
     it "does not leak an exposing call's instant into a later queue_exposure" do
       context = create_context([switchback, switchback(2, "exp_other")])

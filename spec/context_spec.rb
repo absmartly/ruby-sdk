@@ -446,6 +446,19 @@ RSpec.describe Context do
     expect(VariantAssigner.new(125.0).key).to eq(VariantAssigner.new("125").key)
     expect(VariantAssigner.new(125.75).key).to eq(VariantAssigner.new("126").key)
     expect(VariantAssigner.new(125).key).to eq(VariantAssigner.new("125").key)
+
+    # On the wire, the ordinary publish carries the MD5 of "126" (computed outside Ruby), not of
+    # Float#to_s "125.75" (DLsKSBpnnh4fCt33hOku3w).
+    published = []
+    handler = Object.new
+    handler.define_singleton_method(:publish) { |_c, e| published << e; OpenStruct.new(success?: true) }
+    config = ContextConfig.create
+    config.set_units(session_id: 125.75)
+    context = create_context(data_future_ready, config: config, evt_handler: handler)
+    context.treatment("exp_test_ab")
+    context.publish
+    expect(published.length).to eq(1)
+    expect(published[0].units.map { |u| [u.type, u.uid] }).to eq([["session_id", "BpBZt--EDwx0qBTskje27A"]])
   end
 
   it "set unit converts symbols and string-like uids to strings, as in v1.3.0" do

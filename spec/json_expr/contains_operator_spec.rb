@@ -66,8 +66,8 @@ RSpec.describe "contains operator" do
   # A null or missing operand list gives null for both names.
   it "gives null for malformed operands, as in does" do
     [nil, [], [value("a")], "x"].each do |operands|
-      expect(expr.evaluate_expr({ contains: operands }, {})).to eq(expr.evaluate_expr({ in: operands }, {})),
-                                                                 operands.inspect
+      expect(expr.evaluate_expr({ contains: operands }, {})).to be_nil, operands.inspect
+      expect(expr.evaluate_expr({ in: operands }, {})).to be_nil, operands.inspect
     end
   end
 end

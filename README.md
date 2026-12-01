@@ -474,7 +474,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Error`     | `Context` receives an error                             | Error object thrown                          |
 | `Ready`     | `Context` turns ready                                   | ContextData used to initialize the context   |
 | `Refresh`   | `Context.refresh()` method succeeds                     | ContextData used to refresh the context      |
-| `Publish`   | `Context.publish()` method succeeds                     | PublishEvent sent to the collector           |
+| `Publish`   | Each request a publish delivers (one per `publish()`, or one per request when a switchback exposure is sent in a request of its own; a later request in the same call can still fail) | PublishEvent sent to the collector |
 | `Exposure`  | `Context.treatment()` method succeeds on first exposure | Exposure data enqueued for publishing        |
 | `Goal`      | `Context.track()` method succeeds                       | GoalAchievement enqueued for publishing      |
 | `Close`     | `Context.close()` method succeeds the first time        | `nil`                                        |

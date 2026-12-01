@@ -86,6 +86,22 @@ RSpec.describe "Local server integration (real HTTP)" do
 
   after { server.stop }
 
+  # A configured application version reaches the wire on both requests.
+  it "sends a configured X-Application-Version on the real GET and PUT" do
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev",
+                                         application_version: 42)
+    context_config = ContextConfig.create
+    context_config.set_unit("user_id", "123456789")
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    context.track("payment", { value: 99 })
+    context.publish
+
+    get_req = server.requests.find { |r| r[:method] == "GET" }
+    put_req = server.requests.find { |r| r[:method] == "PUT" }
+    expect([get_req, put_req].map { |r| r[:headers]["x-application-version"] }).to eq(%w[42 42])
+  end
+
   it "performs a real GET /context and PUT /context against a local server" do
     sdk = ABSmartly.new(
       server.base_url,

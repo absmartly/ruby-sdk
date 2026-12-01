@@ -25,7 +25,13 @@ class Hashing
     # ids one hash.
     unless unit.ascii_only? ||
            ((unit.encoding == Encoding::BINARY || unit.encoding == Encoding::US_ASCII) && !utf8_text?(unit))
-      unit = to_utf8(unit)
+      begin
+        unit = to_utf8(unit)
+      rescue Encoding::ConverterNotFoundError
+        # An encoding Ruby has no UTF-8 converter for (e.g. Windows-1258)
+        # keeps 1.4.0's own-bytes hash, so the unit can still be published.
+        nil
+      end
     end
     base64_url_no_padding(Digest::MD5.digest(unit.b))
   end
@@ -78,8 +84,8 @@ class Hashing
   # Whether binary bytes are UTF-8 text once CESU-8 surrogate pairs are
   # joined (a lone surrogate counts as text, as JavaScript would encode it).
   def self.utf8_text?(bytes)
-    joined = bytes.b.gsub(ENCODED_SURROGATE_PAIR, "\u{FFFD}".b).gsub(ENCODED_SURROGATE, "\u{FFFD}".b)
-    joined.force_encoding(Encoding::UTF_8).valid_encoding?
+    # Each surrogate half, paired or not, is text; replacing them is enough.
+    bytes.b.gsub(ENCODED_SURROGATE, "\u{FFFD}".b).force_encoding(Encoding::UTF_8).valid_encoding?
   end
   private_class_method :utf8_text?
 end
