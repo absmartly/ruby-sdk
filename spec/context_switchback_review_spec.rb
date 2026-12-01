@@ -1265,5 +1265,78 @@ module ContextSwitchbackReviewSpec
       slot = context.send(:switchback_resolution_for_test, "exp_sb")
       expect([slot.eligible, slot.switchback_silent]).to eq([false, true])
     end
+
+    def recording_publisher(sent, responses = [])
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        sent << [event.exposures&.map(&:name), event.goals&.map(&:name)]
+        responses.empty? ? OpenStruct.new(success?: true) : responses.shift
+      end
+      publisher
+    end
+
+    # Raises in the publishing thread on the given calls to publish_failed?, that is, after a
+    # response arrived but before it was recorded.
+    def interrupt_on_check(context, calls)
+      me = Thread.current
+      n = 0
+      stop = Class.new(StandardError)
+      allow(context).to receive(:publish_failed?).and_wrap_original do |original, *args|
+        n += 1
+        me.raise(stop.new) if calls.include?(n)
+        original.call(*args)
+      end
+      stop
+    end
+
+    def lone_publish_context(publisher)
+      context = create_context([switchback], publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.track("goal")
+      context
+    end
+
+    it "does not resend an accepted request when a later response raises from success?" do
+      sent = []
+      bad = Object.new
+      bad.define_singleton_method(:success?) { raise ArgumentError, "bad response" }
+      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true), bad]))
+      expect { context.publish }.to raise_error(ArgumentError)
+      context.publish
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(%w[exp_sb exp_sb])
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "keeps the second accepted request dequeued when interrupted after its response" do
+      sent = []
+      context = split_publish_context(recording_publisher(sent))
+      stop = interrupt_on_check(context, [2])
+      expect { context.publish }.to raise_error(stop)
+      context.publish
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "drops a close-rejected request interrupted before its response was recorded" do
+      sent = []
+      context = lone_publish_context(recording_publisher(sent, [OpenStruct.new(success?: false, status: 503)]))
+      stop = interrupt_on_check(context, [1])
+      expect { context.close }.to raise_error(stop)
+      expect(context.pending_count).to eq(0)
+      expect(sent.length).to eq(1)
+    end
+
+    it "defers an interrupt posted while an unrecorded response is classified" do
+      sent = []
+      context = lone_publish_context(recording_publisher(sent))
+      stop = interrupt_on_check(context, [1, 2])
+      expect { context.publish }.to raise_error(stop)
+      context.publish
+      expect(sent.length).to eq(1)
+      expect(context.pending_count).to eq(0)
+    end
   end
 end

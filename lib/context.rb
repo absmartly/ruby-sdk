@@ -965,6 +965,9 @@ class Context
             if !unrecorded.equal?(NO_RESPONSE) && (drop_rejected || !publish_failed?(unrecorded))
               done << members[current]
             end
+          ensure
+            # A response that raises from its predicates still leaves the
+            # requests accepted before it dequeued.
             remove_delivered(sent, done) unless done.empty?
           end
         end
