@@ -53,9 +53,14 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
+  # Interrupt masks for the clock guard, frozen so the masks themselves are
+  # not allocated per read.
+  DEFER_INTERRUPTS = { Object => :never }.freeze
+  ALLOW_INTERRUPTS = { Object => :immediate }.freeze
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
-                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK
+                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK,
+                   :DEFER_INTERRUPTS, :ALLOW_INTERRUPTS
 
   attr_reader :pending_count
 
@@ -719,14 +724,14 @@ class Context
           end
 
           if event.nil?
-            # Each request was logged as it was delivered. Masked, so an
-            # interrupt can't leave the delivered requests queued for resend.
-            Thread.handle_interrupt(Object => :never) { remove_published(sent) }
+            # Each request was logged as it was delivered and dequeued by the
+            # helper; an empty batch (nothing but dropped exposures) too.
+            Thread.handle_interrupt(Object => :never) { remove_published(sent) } unless dequeued
             Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
             response
           elsif publish_failed?(response)
             log_publish_failure(response)
-            remove_published(sent) if drop_rejected
+            remove_published(sent) if drop_rejected && !dequeued
             response
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
@@ -847,11 +852,12 @@ class Context
     # attributes its period read. Requests go in order and stop at the first
     # failure (close, with drop_rejected, drops the rejected request's events
     # and sends the rest). Returns [event, response, dequeued]: the single
-    # request's event (dequeued is true once it was accepted and removed from
-    # the queue before flush logs it), or nil once more than one request was
-    # attempted (each logged); on a failure that stops the call, the failed
-    # request's event and response. An exposure whose served cluster can't be
-    # rebuilt is dropped and logged, never sent with another cluster.
+    # request's event, or nil once more than one request was attempted (each
+    # logged); on a failure that stops the call, the failed request's event
+    # and response. dequeued is true when the helper already removed the
+    # handled events by identity, so flush must not remove a prefix. An
+    # exposure whose served cluster can't be rebuilt is dropped and logged,
+    # never sent with another cluster.
     def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
       published_at = now_millis
       response = nil
@@ -884,14 +890,18 @@ class Context
         events << publish_event(published_at, served_units, copy_attributes(served), [exposure], [])
         members << [exposure]
       end
-      unattributable&.each do |exposure|
-        log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
+      unless unattributable.nil?
+        # Dequeued by identity (masked) before the drop is logged, so an
+        # interrupt in that callback can't leave it queued to be logged again.
+        Thread.handle_interrupt(Object => :never) { remove_delivered(sent, [unattributable]) }
+        unattributable.each do |exposure|
+          log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
+        end
       end
-      # Nothing else to send: flush dequeues the whole batch.
-      return [nil, nil, false] if events.empty?
+      # Nothing else to send; the dropped exposures are already dequeued.
+      return [nil, nil, true] if events.empty?
 
-      # Dropped exposures count as done, so every cleanup path dequeues them.
-      done = unattributable.nil? ? [] : [unattributable]
+      done = []
       complete = false
       begin
         events.each_with_index do |event, i|
@@ -903,13 +913,14 @@ class Context
           end
           if events.length == 1
             complete = true
-            # Accepted: dequeued (masked) before flush runs the logger, so a
-            # cancellation in that callback can't resend it.
-            unless publish_failed?(response)
-              Thread.handle_interrupt(Object => :never) { remove_delivered(sent, members + done) }
+            # Accepted (or, for close, rejected and dropped): dequeued by
+            # identity (masked) before flush runs the logger, so a cancellation
+            # in that callback can't resend it and flush shifts no prefix that
+            # an event queued during the request now occupies.
+            if !publish_failed?(response) || drop_rejected
+              Thread.handle_interrupt(Object => :never) { remove_delivered(sent, members) }
               return [event, response, true]
             end
-            Thread.handle_interrupt(Object => :never) { remove_delivered(sent, done) } unless done.empty?
             return [event, response, false]
           end
 
@@ -925,8 +936,13 @@ class Context
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
           end
         end
-        complete = true
-        [nil, response]
+        # Dequeued by identity (masked) before reporting completion, so an
+        # interrupt at the hand-off to flush can't leave them queued.
+        Thread.handle_interrupt(Object => :never) do
+          remove_delivered(sent, done)
+          complete = true
+        end
+        [nil, response, true]
       ensure
         # A failure, an error or a cancellation (Timeout, Thread#kill) that
         # stops the call keeps the requests already accepted (or, for close,
@@ -953,7 +969,8 @@ class Context
     def attributes_copying(roots)
       @attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
-        if roots.include?(cluster_name(attribute.name))
+        # Classified by the copied name, the one that is published.
+        if roots.include?(cluster_name(name))
           Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
         elsif name.equal?(attribute.name)
           attribute
@@ -1421,13 +1438,31 @@ class Context
       fiber = Fiber.current
       # Per context and per fiber: another context's clock read, or another
       # thread's, is not a re-entry. The first reader is held in an ivar and
-      # only concurrent ones go to the Hash, so a read allocates nothing.
-      # The check and the registration are one step under a small lock, and
-      # each fiber clears only its own registration, so threads sharing a
-      # context never overwrite or clear each other's.
-      primary = @switchback_guard.synchronize do
+      # only concurrent ones go to the Hash. The check and the registration
+      # are one step under a small lock, and each fiber clears only its own
+      # registration. Registration and release run with interrupts deferred,
+      # and the release is in the ensure of the scope that registered, so an
+      # interrupt can't leave this fiber registered (which would make its
+      # next read serve control with no exposure); the supplied clock itself
+      # stays interruptible. Only switchback reads take this path.
+      Thread.handle_interrupt(DEFER_INTERRUPTS) do
+        primary = switchback_register(fiber)
+        return nil if primary.nil?
+
+        begin
+          Thread.handle_interrupt(ALLOW_INTERRUPTS) { now_millis }
+        ensure
+          switchback_release(fiber, primary)
+        end
+      end
+    end
+
+    # true when fiber became the primary reader, false when it was added to
+    # the Hash, nil when it is already reading (a re-entry).
+    def switchback_register(fiber)
+      @switchback_guard.synchronize do
         reader = @switchback_reader
-        next :reentered if fiber.equal?(reader) || @switchback_readers.key?(fiber)
+        return nil if fiber.equal?(reader) || @switchback_readers.key?(fiber)
 
         if reader.nil?
           @switchback_reader = fiber
@@ -1437,17 +1472,14 @@ class Context
           false
         end
       end
-      return nil if primary == :reentered
+    end
 
-      begin
-        now_millis
-      ensure
-        @switchback_guard.synchronize do
-          if primary
-            @switchback_reader = nil if @switchback_reader.equal?(fiber)
-          else
-            @switchback_readers.delete(fiber)
-          end
+    def switchback_release(fiber, primary)
+      @switchback_guard.synchronize do
+        if primary
+          @switchback_reader = nil if @switchback_reader.equal?(fiber)
+        else
+          @switchback_readers.delete(fiber)
         end
       end
     end

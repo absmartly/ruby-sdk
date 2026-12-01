@@ -465,8 +465,12 @@ module ContextSwitchbackReviewSpec
       context.set_attribute("city", "Faro")
       context.track("goal")
       context.publish
+      # The rejected exposure stays queued for the retry, and the retry sends it with Lisboa.
+      expect(bodies).to eq([["Lisboa"]])
+      expect(context.pending_count).to eq(1)
       context.publish
-      expect(bodies.last).to eq(["Lisboa"])
+      expect(bodies).to eq([["Lisboa"], ["Lisboa"]])
+      expect(context.pending_count).to eq(0)
       expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq("Lisboa")
     end
 
@@ -753,7 +757,8 @@ module ContextSwitchbackReviewSpec
       context = split_publish_context(publisher)
       stop = Class.new(StandardError)
       me = Thread.current
-      allow(context).to receive(:remove_published).and_wrap_original do |original, *args|
+      # Posted as the delivered requests are removed (by identity); the removal must still finish.
+      allow(context).to receive(:remove_delivered).and_wrap_original do |original, *args|
         me.raise(stop.new)
         original.call(*args)
       end
@@ -803,6 +808,150 @@ module ContextSwitchbackReviewSpec
       context.set_attribute("city", "Lisboa")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
       expect(context.peek_treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+    end
+
+    # An interrupt at the hand-off after every split request was accepted can't leave them queued.
+    it "keeps an accepted split publish dequeued when an interrupt lands after the last request" do
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
+        OpenStruct.new(success?: true)
+      end
+      context = split_publish_context(publisher)
+      stop = Class.new(StandardError)
+      me = Thread.current
+      # The interrupt is posted as the helper hands back to flush, before flush removes anything.
+      allow(context).to receive(:publish_with_switchbacks).and_wrap_original do |original, *args|
+        result = original.call(*args)
+        me.raise(stop.new)
+        result
+      end
+      expect { context.publish }.to raise_error(stop)
+      context.publish
+      expect(sent.length).to eq(2)
+      expect(context.pending_count).to eq(0)
+    end
+
+    # An interrupt in the drop logger can't leave the dropped exposure queued (logged again, and
+    # holding back the goal) for the next publish.
+    it "dequeues a dropped exposure before logging the drop" do
+      undupable = Class.new(Hash) do
+        def dup
+          raise "no dup"
+        end
+      end
+      geo = undupable.new
+      geo.store("city", +"Lisboa")
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
+        OpenStruct.new(success?: true)
+      end
+      drops = 0
+      # Not a StandardError, like the exception Timeout and Thread#kill unwind with, so the
+      # SDK's logger guard does not swallow it.
+      stop = Class.new(Exception) # rubocop:disable Lint/InheritException
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, data|
+        next unless type == ContextEventLogger::EVENT_TYPE::ERROR && data.to_s.include?("dropped")
+
+        drops += 1
+        raise stop if drops == 1
+      end
+      context = build_context(data_of([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })]),
+                              units: { UNIT_TYPE => UID }, provider: provider, publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", geo)
+      context.treatment("exp_sb")
+      geo["city"].replace("Faro")
+      context.track("goal")
+      expect { context.publish }.to raise_error(stop)
+      context.publish
+      expect(drops).to eq(1)
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to be_empty
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    # close drops a rejected switchback request by identity, so an exposure queued during that
+    # request is still sent before the context seals.
+    it "keeps an exposure queued during close's rejected request" do
+      undupable = Class.new(Hash) do
+        def dup
+          raise "no dup"
+        end
+      end
+      geo = undupable.new
+      geo.store("city", +"Lisboa")
+      context = nil
+      sent = []
+      queued_during = false
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
+        unless queued_during
+          queued_during = true
+          context.treatment("exp_unit")
+          next OpenStruct.new(success?: false, status: 503)
+        end
+        OpenStruct.new(success?: true)
+      end
+      experiments = [switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" }), unit_experiment(2, "exp_unit")]
+      context = build_context(data_of(experiments), units: { UNIT_TYPE => UID }, provider: provider, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", geo)
+      context.treatment("exp_sb")
+      geo["city"].replace("Faro")
+      context.track("goal")
+      context.close
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to include("exp_unit")
+      expect(context.closed?).to be(true)
+    end
+
+    # The snapshot decides which attributes are cluster sources by the name it publishes, so a name
+    # renamed in place during the snapshot can't leave a published cluster value uncopied.
+    it "classifies snapshot attributes by the copied name" do
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      name = +"region"
+      context.set_attribute(name, +"Lisboa")
+      calls = 0
+      allow(context).to receive(:copy_attribute_name).and_wrap_original do |original, n|
+        copied = original.call(n)
+        calls += 1
+        name.replace("city") if n.equal?(name)
+        copied
+      end
+      snapshot = context.send(:attributes_copying, Set["region"])
+      expect(calls).to eq(1)
+      expect(snapshot[0].name).to eq("region")
+      expect(snapshot[0].value).not_to equal(context.send(:attributes)[0].value)
+    end
+
+    # An interrupt between the guard's registration and its cleanup scope can't leave the fiber
+    # registered (which would make its next read serve control with no exposure).
+    it "keeps no clock guard registration after an interrupt during registration" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      stop = Class.new(StandardError)
+      me = Thread.current
+      raised = false
+      guard = context.instance_variable_get(:@switchback_guard)
+      allow(guard).to receive(:synchronize).and_wrap_original do |original, &block|
+        result = original.call(&block)
+        unless raised
+          raised = true
+          me.raise(stop.new)
+        end
+        result
+      end
+      expect { context.treatment("exp_sb") }.to raise_error(stop)
+      expect(context.instance_variable_get(:@switchback_reader)).to be_nil
+      expect(context.instance_variable_get(:@switchback_readers)).to be_empty
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
     end
 
     # The request carries the cluster value its check saw, even if the caller changes the set
