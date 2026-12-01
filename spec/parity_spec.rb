@@ -83,6 +83,9 @@ RSpec.describe "JavaScript SDK parity" do
       y = "\xFE\xFF\x01".dup.force_encoding("US-ASCII")
       expect(Hashing.hash_unit(x)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(x.b)))
       expect(Hashing.hash_unit(x)).not_to eq(Hashing.hash_unit(y))
+      # to_utf8 itself still returns UTF-8 text, as in 1.4.0.
+      expect(Hashing.to_utf8(a).bytes).to eq([239, 191, 189, 239, 191, 189, 1])
+      expect(Hashing.to_utf8(x).encoding).to eq(Encoding::UTF_8)
       # A lone surrogate written as bytes is still text, as JavaScript encodes it.
       expect(Hashing.hash_unit("ab\xED\xA0\xBDcd".b)).to eq(lone_surrogate_hash)
     end

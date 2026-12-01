@@ -18,8 +18,15 @@ class Hashing
   def self.hash_unit(value)
     unit = value.is_a?(Float) ? number_to_fixed0(value) : value.to_s
     # ASCII text has the same bytes in UTF-8 and every ASCII-compatible
-    # encoding, so only other text is transcoded.
-    unit = to_utf8(unit) unless unit.ascii_only?
+    # encoding, so only other text is transcoded. A binary or US-ASCII string
+    # that is not UTF-8 text even after joining CESU-8 pairs (raw bytes such
+    # as a BINARY(16) id or a digest) is hashed from its own bytes, as in
+    # 1.4.0: replacing each invalid byte with U+FFFD would give distinct byte
+    # ids one hash.
+    unless unit.ascii_only? ||
+           ((unit.encoding == Encoding::BINARY || unit.encoding == Encoding::US_ASCII) && !utf8_text?(unit))
+      unit = to_utf8(unit)
+    end
     base64_url_no_padding(Digest::MD5.digest(unit.b))
   end
 
@@ -49,15 +56,11 @@ class Hashing
   # BMP become the standard 4-byte sequence and each lone surrogate becomes
   # U+FFFD, matching the JavaScript SDK's TextEncoder-based encoding. Strings in
   # another encoding (e.g. UTF-16) are transcoded; binary strings are read as
-  # UTF-8 bytes. A binary or US-ASCII string that is not UTF-8 text even after
-  # joining CESU-8 pairs (raw bytes such as a BINARY(16) id or a digest) is
-  # hashed from its own bytes, as in 1.4.0: replacing each invalid byte with
-  # U+FFFD would give distinct byte ids one hash.
+  # UTF-8 bytes.
   def self.to_utf8(value)
     str = value.to_s
     if str.encoding == Encoding::UTF_8 || str.encoding == Encoding::BINARY || str.encoding == Encoding::US_ASCII
       return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
-      return str.b if str.encoding != Encoding::UTF_8 && !utf8_text?(str)
 
       bytes = str.b
       bytes = bytes.gsub(ENCODED_SURROGATE_PAIR) do
