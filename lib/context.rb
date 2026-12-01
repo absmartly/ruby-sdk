@@ -718,8 +718,9 @@ class Context
           end
 
           if event.nil?
-            # Each request was logged as it was delivered.
-            remove_published(sent)
+            # Each request was logged as it was delivered. Masked, so an
+            # interrupt can't leave the delivered requests queued for resend.
+            Thread.handle_interrupt(Object => :never) { remove_published(sent) }
             Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
             response
           elsif publish_failed?(response)
@@ -873,7 +874,9 @@ class Context
         members << batch_exposures + achievements
       end
       separate&.each do |exposure, (served_units, served)|
-        events << publish_event(published_at, served_units, served, [exposure], [])
+        # Copies, so a publisher that changes a value in place can't change
+        # the slot's cached cluster (or what a retry is credited to).
+        events << publish_event(published_at, served_units, copy_attributes(served), [exposure], [])
         members << [exposure]
       end
 
@@ -931,10 +934,28 @@ class Context
     # The attributes, with the value of each one named in roots copied.
     def attributes_copying(roots)
       @attributes.map do |attribute|
-        next attribute unless roots.include?(attribute.name.to_s.strip)
-
-        Attribute.new(attribute.name, copy_attribute_value(attribute.value), attribute.set_at)
+        name = copy_attribute_name(attribute.name)
+        if roots.include?(attribute.name.to_s.strip)
+          Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
+        elsif name.equal?(attribute.name)
+          attribute
+        else
+          Attribute.new(name, attribute.value, attribute.set_at)
+        end
       end
+    end
+
+    # A mutable String name is copied (frozen), so a caller renaming the
+    # object it set can't change a checked snapshot; Symbols and frozen names
+    # are kept as they are.
+    def copy_attribute_name(name)
+      name.is_a?(String) && !name.frozen? ? name.dup.freeze : name
+    end
+
+    # Attribute copies with their values copied, for a request a publisher
+    # may change.
+    def copy_attributes(attributes)
+      attributes.map { |a| Attribute.new(a.name, copy_attribute_value(a.value), a.set_at) }
     end
 
     def log_publish_failure(response)
@@ -1381,22 +1402,32 @@ class Context
       # Per context and per fiber: another context's clock read, or another
       # thread's, is not a re-entry. The first reader is held in an ivar and
       # only concurrent ones go to the Hash, so a read allocates nothing.
-      reader = @switchback_reader
-      return nil if fiber.equal?(reader) || @switchback_readers.key?(fiber)
+      # The check and the registration are one step under a small lock, and
+      # each fiber clears only its own registration, so threads sharing a
+      # context never overwrite or clear each other's.
+      primary = @switchback_guard.synchronize do
+        reader = @switchback_reader
+        next :reentered if fiber.equal?(reader) || @switchback_readers.key?(fiber)
 
-      if reader.nil?
-        @switchback_reader = fiber
-        begin
-          now_millis
-        ensure
-          @switchback_reader = nil
+        if reader.nil?
+          @switchback_reader = fiber
+          true
+        else
+          @switchback_readers[fiber] = true
+          false
         end
-      else
-        @switchback_readers[fiber] = true
-        begin
-          now_millis
-        ensure
-          @switchback_readers.delete(fiber)
+      end
+      return nil if primary == :reentered
+
+      begin
+        now_millis
+      ensure
+        @switchback_guard.synchronize do
+          if primary
+            @switchback_reader = nil if @switchback_reader.equal?(fiber)
+          else
+            @switchback_readers.delete(fiber)
+          end
         end
       end
     end
@@ -2301,6 +2332,7 @@ class Context
       @switchbacks = nil
       @switchback_reader = nil
       @switchback_readers = {}.compare_by_identity
+      @switchback_guard = Mutex.new
       @assignments = {}
       @clock = clock.is_a?(String) ? Time.iso8601(clock) : clock
       @fixed_millis = nil

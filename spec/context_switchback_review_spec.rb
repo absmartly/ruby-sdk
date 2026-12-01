@@ -441,6 +441,136 @@ module ContextSwitchbackReviewSpec
       expect(other.pending_count).to eq(1)
     end
 
+    # A separate request carries copies of the served cluster values: a publisher that changes one
+    # in place and rejects the request can't change the cluster the retry is credited to.
+    it "keeps the served cluster when a publisher mutates a rejected separate request" do
+      attempts = 0
+      bodies = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        attempts += 1
+        if event.exposures&.any?
+          bodies << event.attributes.select { |a| a.name.to_s == "city" }.map { |a| a.value.dup }
+          if attempts <= 2
+            event.attributes.each { |a| a.value.replace("Faro") if a.value.is_a?(String) && a.value == "Lisboa" }
+            next OpenStruct.new(success?: false, status: 503)
+          end
+        end
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      context.publish
+      context.publish
+      expect(bodies.last).to eq(["Lisboa"])
+      expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq("Lisboa")
+    end
+
+    # The batch snapshot copies attribute names too: renaming a set name in place after the check
+    # can't change the request.
+    it "publishes the attribute names the batch check saw" do
+      captured = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        captured.concat(event.attributes&.map { |a| a.name.to_s.dup } || [])
+        OpenStruct.new(success?: true)
+      end
+      name = +"city"
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute(name, "Lisboa")
+      context.treatment("exp_sb")
+      checked = false
+      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
+        result = original.call(*args)
+        name.replace("region") unless checked
+        checked = true
+        result
+      end
+      context.publish
+      expect(captured).to include("city")
+      expect(captured).not_to include("region")
+    end
+
+    # Two threads reading one context's clock at once each keep their own guard: a clock that
+    # re-enters on either thread gets control, never a second clock read.
+    it "keeps each thread's clock guard when two threads read at once" do
+      context = nil
+      armed = false
+      gate = Queue.new
+      waiting = Queue.new
+      depths = Hash.new(0)
+      lock = Mutex.new
+      nested = Queue.new
+      thread_clock = Object.new
+      thread_clock.define_singleton_method(:call) do
+        if armed
+          key = Thread.current
+          depth = lock.synchronize { depths[key] += 1 }
+          raise "clock re-entered" if depth > 1
+
+          begin
+            waiting << true
+            gate.pop
+            nested << context.peek_treatment("exp_sb")
+          ensure
+            lock.synchronize { depths[key] -= 1 }
+          end
+        end
+        ANCHOR + 10
+      end
+      config = ContextConfig.create
+      config.set_units(UNIT_TYPE => UID)
+      config.set_attributes("city" => "Lisboa")
+      context = Context.create(thread_clock, config, ready(data_of([switchback])), nil,
+                               SwitchbackSpecSupport::Publisher.new, nil, DefaultVariableParser.new,
+                               AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      # Pause the first thread between the guard's re-entry check and its registration (the
+      # `if reader.nil?` line), let the second thread go through, then resume the first. An
+      # unsynchronized check-then-set lets both register as the primary reader there, so the first
+      # one's re-entry is not recognised; a locked check-and-register holds the second thread
+      # back until the first has registered.
+      source = Context.instance_method(:switchback_reading).source_location.first
+      gate_line = File.readlines(source).index { |l| l.strip == "if reader.nil?" } + 1
+      paused = Queue.new
+      resume = Queue.new
+      first = nil
+      trace = TracePoint.new(:line) do |tp|
+        next unless tp.path == source && tp.lineno == gate_line && first.nil? && armed
+
+        first = Thread.current
+        paused << true
+        resume.pop
+      end
+      trace.enable
+      armed = true
+      threads = [Thread.new { context.treatment("exp_sb") }]
+      Timeout.timeout(5) { paused.pop }
+      threads << Thread.new { context.treatment("exp_sb") }
+      # Unsynchronized, the second thread reaches its clock; locked, it waits for the first.
+      second_arrived = begin
+        Timeout.timeout(1) { waiting.pop }
+        true
+      rescue Timeout::Error
+        false
+      end
+      resume << true
+      (second_arrived ? 1 : 2).times { Timeout.timeout(5) { waiting.pop } }
+      trace.disable
+      2.times { gate << true }
+      values = threads.map { |t| t.join(5)&.value }
+      expect(values).to eq([draw("Lisboa", 0, SEED_HI, SEED_LO, 2)] * 2)
+      expect([nested.pop, nested.pop]).to eq([0, 0])
+      expect(context.instance_variable_get(:@switchback_readers)).to be_empty
+    ensure
+      trace&.disable
+      threads&.each { |t| t.kill if t.alive? }
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do
