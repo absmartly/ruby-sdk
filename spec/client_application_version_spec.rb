@@ -38,7 +38,8 @@ RSpec.describe "Client application version" do
   it "sends 0 for anything else" do
     ["2.4.1", "1.0", "", "   ", "-1", -1, "+1", "1e3", "12a", "1_000", "١", "1\n2",
      "1000000000000000000", 1_000_000_000_000_000_000, 1.5, -2.0, Float::NAN, Float::INFINITY,
-     :"123", ["1"], { v: 1 }, true].each do |version|
+     :"123", ["1"], { v: 1 }, true, "12".encode("UTF-16LE"), "12a".encode("UTF-16LE"),
+     "1\xFF".dup.force_encoding("UTF-8")].each do |version|
       expect(header(version)).to eq("0"), version.inspect
     end
   end

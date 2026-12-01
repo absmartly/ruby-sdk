@@ -440,9 +440,9 @@ module ContextSwitchbackSpec
           clock.now = ANCHOR + HOUR
           clock.next_read = ANCHOR + HOUR - 1
         end
-        # A variable read's walk starts again on the refreshed data, at a reading of its own; the
-        # value and the exposure still come from that one reading.
-        arm, at = api == :variable_value ? [EXPECTED_2_ARMS[1], ANCHOR + HOUR] : [EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1]
+        # Every read takes its one reading only once it finds the switchback, so the value and the
+        # exposure come from that reading.
+        arm, at = [EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1]
         expect(worker.value).to eq([arm, []])
         expect(EXPECTED_2_ARMS[0]).not_to eq(EXPECTED_2_ARMS[1])
         expected = api == :peek_treatment ? [] : [sb_exposure(1, "exp_sb", arm, at, true, true)]
@@ -894,13 +894,15 @@ module ContextSwitchbackSpec
       expect(published_exposures(context).map(&:exposed_at)).to eq([ANCHOR + 5, ANCHOR + 9])
     end
 
+    # A unit experiment next to a switchback reads the clock only for its own exposure, as in 1.4.0:
+    # the one reading is the one it is stamped with.
     it "keeps stamping unit experiments at enqueue time" do
       context = create_context([switchback(randomizationType: "unit"), switchback(2, "exp_other")])
       clock.now = ANCHOR + HOUR
       clock.next_read = ANCHOR + HOUR - 1
 
       variant = context.treatment("exp_sb")
-      expect(published_exposures(context)).to eq([sb_exposure(1, "exp_sb", variant, ANCHOR + HOUR, true, true)])
+      expect(published_exposures(context)).to eq([sb_exposure(1, "exp_sb", variant, ANCHOR + HOUR - 1, true, true)])
     end
 
     # A grid change that lowers the current index below the retained ones must not evict the slot

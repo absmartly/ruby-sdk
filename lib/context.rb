@@ -50,9 +50,12 @@ class Context
   # (nil on the legacy path), their root attribute names, the cache
   # generation and the schedule identity.
   SwitchbackEntry = Struct.new(:source_types, :source_paths, :source_roots, :generation, :grid)
+  # Returned by a variable walk that reached a switchback without a clock
+  # reading: the walk starts again with one.
+  NEEDS_CLOCK = Object.new.freeze
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
-                   :SwitchbackEntry, :SwitchbackSnapshot
+                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK
 
   attr_reader :pending_count
 
@@ -278,10 +281,17 @@ class Context
   def treatment(experiment_name)
     check_ready?(true)
 
-    # A switchback is resolved, and exposed, at one clock reading.
-    now = @switchbacks ? now_millis : nil
+    now = nil
     while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
-      assignment = assignment(experiment_name, now)
+      assignment = assignment(experiment_name, now, true)
+      # A switchback is resolved, and exposed, at this call's one clock
+      # reading, taken only once the lookup found a switchback: an ordinary
+      # experiment keeps 1.4.0's claim-first path, so a clock that reads it is
+      # not re-entered.
+      if assignment.nil?
+        now = now_millis
+        next
+      end
       # set_unit may evict it between the lookup and the exposure claim:
       # then it is resolved again, so the variant served is the one exposed.
       return assignment.variant unless claim_and_queue_exposure(assignment, experiment_name, now) == :evicted
@@ -524,9 +534,9 @@ class Context
 
         # Only this assignment is claimed, without holding a lock over the
         # supplied clock; distinct nested or concurrent exposures can proceed.
-        # A switchback looked up without a reading (see assignment) exposes
-        # at the reading its slot was resolved at.
-        exposed_at = assignment.switchback ? now || assignment.serving_read_at : now_millis
+        # An SDK read exposes a switchback at the reading that chose its
+        # period; a direct queue_exposure call (no reading) at its own.
+        exposed_at = assignment.switchback && !now.nil? ? now : now_millis
         exposure = nil
         holdout_exposures = nil
         @queue_mutex.synchronize do
@@ -699,7 +709,8 @@ class Context
               raise
             end
           else
-            event, response = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent)
+            event, response = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
+                                                       drop_rejected)
           end
 
           if event.nil?
@@ -773,14 +784,12 @@ class Context
       end
     end
 
-    # Removes the events of the delivered requests of a partly delivered
-    # switchback publish; the rest stay queued for the next attempt.
-    def remove_delivered((exposures, _, achievements, _), events)
+    # Removes the events of the delivered (or, for close, dropped) requests
+    # of a partly done switchback publish, given as each request's queued
+    # events; the rest stay queued for the next attempt.
+    def remove_delivered((exposures, _, achievements, _), members)
       sent = Set.new.compare_by_identity
-      events.each do |event|
-        event.exposures&.each { |e| sent << e }
-        event.goals&.each { |g| sent << g }
-      end
+      members.each { |events| sent.merge(events) }
       @queue_mutex.synchronize do
         @exposures.reject! { |e| sent.include?(e) } if @exposures.equal?(exposures)
         @achievements.reject! { |g| sent.include?(g) } if @achievements.equal?(achievements)
@@ -835,43 +844,86 @@ class Context
     # unit or cluster (a later set_unit, an attribute set in its millisecond, a
     # clock rewind) is sent in a request of its own, with the units and
     # attributes its period read. Requests go in order and stop at the first
-    # failure. Returns [event, response]: the single request's event, or nil
-    # once more than one request was delivered (each logged as delivered);
-    # on a failure, the failed request's event and response.
-    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent)
+    # failure (close, with drop_rejected, drops the rejected request's events
+    # and sends the rest). Returns [event, response]: the single request's
+    # event, or nil once more than one request was attempted (each logged);
+    # on a failure that stops the call, the failed request's event and
+    # response.
+    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
       published_at = now_millis
       response = nil
       # The batch body is the snapshot the exposures are checked against, so a
-      # set_unit or set_attribute racing this publish can't change it.
+      # set_unit or set_attribute racing this publish can't change it; the
+      # cluster-source values are copied, so the request carries the values
+      # that were checked even if the caller changes them in place.
       units = @units.dup
-      attributes = @attributes.dup
+      attributes = batch_attributes(switchback_exposures)
       separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       events = []
+      # Each request's queued events, captured before the publisher sees (and
+      # may change) the request.
+      members = []
       unless batch_exposures.empty? && achievements.empty?
         events << publish_event(published_at, units, attributes, batch_exposures, achievements)
+        members << batch_exposures + achievements
       end
-      separate&.each { |exposure, (served_units, served)| events << publish_event(published_at, served_units, served, [exposure], []) }
+      separate&.each do |exposure, (served_units, served)|
+        events << publish_event(published_at, served_units, served, [exposure], [])
+        members << [exposure]
+      end
 
-      delivered = []
-      events.each do |event|
+      done = []
+      events.each_with_index do |event, i|
         begin
           response = @event_handler.publish(self, event)
         rescue StandardError => e
           log_error(e)
-          remove_delivered(sent, delivered) unless delivered.empty?
+          remove_delivered(sent, done) unless done.empty?
           raise
-        end
-        if publish_failed?(response)
-          remove_delivered(sent, delivered) unless delivered.empty?
-          return [event, response]
         end
         return [event, response] if events.length == 1
 
-        log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
-        delivered << event
+        if publish_failed?(response)
+          unless drop_rejected
+            remove_delivered(sent, done) unless done.empty?
+            return [event, response]
+          end
+
+          log_publish_failure(response)
+        else
+          log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+        end
+        done << members[i]
       end
       [nil, response]
+    end
+
+    # The attributes for a batch holding switchback exposures, with the value
+    # of each of their cluster sources copied.
+    def batch_attributes(switchback_exposures)
+      roots = nil
+      switchback_exposures.each_value do |assignment|
+        source_roots = assignment.switchback_entry.switchback.source_roots
+        (roots ||= Set.new).merge(source_roots) unless source_roots.nil?
+      end
+      return @attributes.dup if roots.nil?
+
+      @attributes.map do |attribute|
+        next attribute unless roots.include?(attribute.name.to_s.strip)
+
+        Attribute.new(attribute.name, copy_attribute_value(attribute.value), attribute.set_at)
+      end
+    end
+
+    def log_publish_failure(response)
+      if response.is_a?(Exception)
+        log_error(response)
+      elsif response.respond_to?(:exception) && response.exception
+        log_error(response.exception)
+      else
+        log_error(StandardError.new("Publish failed (status=#{response.respond_to?(:status) ? response.status : 'unknown'})"))
+      end
     end
 
     # exposure => [units, attributes] for each switchback exposure that the
@@ -1276,12 +1328,14 @@ class Context
     # which would reset their exposed flag and expose them again.
     # now is the caller's clock reading, so a switchback's period, its cluster
     # attributes and its exposure's exposedAt all agree; without one, the
-    # clock is read, outside the lock, once a switchback is found (a refresh
-    # installed the first switchback while the caller read no clock); the
-    # slot keeps that reading, which its exposure is stamped with.
-    def assignment(experiment_name, now = nil)
-      @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) } ||
-        assignment(experiment_name, now_millis)
+    # clock is read, outside the lock, once a switchback is found; with
+    # defer_clock nil is returned instead, so the caller takes the reading it
+    # also exposes with.
+    def assignment(experiment_name, now = nil, defer_clock = false)
+      found = @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) }
+      return found if !found.nil? || defer_clock
+
+      assignment(experiment_name, now_millis)
     end
 
     # nil for a switchback when now is nil.
@@ -1456,16 +1510,22 @@ class Context
     def resolve_variable_value(key, default_value, expose)
       key = key.to_s.to_sym
       winner = nil
+      now = nil
       attempts = 0
       while true # rubocop:disable Style/InfiniteLoop -- no block allocation on the read path
         return default_value if attempts >= VARIABLE_WALK_ATTEMPTS
 
         attempts += 1
         state = @state
-        # Read once per walk, so every switchback it resolves shares a reading
-        # (a refresh that installs the first switchback restarts the walk).
-        now = @switchbacks ? now_millis : nil
+        # Read once a candidate is a switchback, so every switchback the walk
+        # resolves shares a reading and an ordinary walk reads no clock
+        # before its claim; the walk then starts again with that reading.
         winner = variable_assignment(key, expose, state, now)
+        if winner.equal?(NEEDS_CLOCK)
+          attempts -= 1
+          now = now_millis
+          next
+        end
         visited = nil
         winner, visited = winner if winner.is_a?(Array)
         # A refresh, even one from a holdout's logger, restarts the walk.
@@ -1503,7 +1563,8 @@ class Context
       while i < candidates.length
         # Resolved from the state current under the assignment lock, so a read
         # that a refresh overtook can't reinstall an old assignment.
-        assignment = assignment(candidates[i].data.name, now)
+        assignment = assignment(candidates[i].data.name, now, true)
+        return NEEDS_CLOCK if assignment.nil?
         # As in java-sdk, visited candidates' holdouts precede the winner's exposure.
         if expose && !assignment.holdout_assignments.nil? &&
            (!assignment.exposed || assignment.overridden) && holdouts_pending?(assignment)
@@ -1849,7 +1910,11 @@ class Context
     end
 
     def switchback_grid(experiment)
-      [Experiment.ordered_clusters(experiment.switchback_clusters), experiment.switchback_cluster_values,
+      values = experiment.switchback_cluster_values
+      # By the text each entry admits, so [17] and [17.0] (which admits
+      # nothing) differ although Ruby's == finds them equal.
+      values = values.map { |value| Absmartly::Switchback::Serving.allowed_text(value) } if values.is_a?(Array)
+      [Experiment.ordered_clusters(experiment.switchback_clusters), values,
        experiment.switchback_start_at, experiment.switchback_period_ms, experiment.switchback_design_type]
     end
 

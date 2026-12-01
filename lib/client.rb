@@ -28,7 +28,9 @@ class Client
       # JavaScript's String(number): the shortest round-trip digits, so 2**56
       # is "72057594037927940" as the JavaScript SDK sends it.
       when Float then version.to_s.to_r.to_i.to_s if version.finite? && version == version.floor
-      when String then version.strip
+      # Only ASCII-compatible, valid text can hold the digits; anything else
+      # (UTF-16, invalid bytes) falls back to "0" rather than raising.
+      when String then version.strip if version.encoding.ascii_compatible? && version.valid_encoding?
       end
     !text.nil? && APPLICATION_VERSION.match?(text) ? text : "0"
   end
