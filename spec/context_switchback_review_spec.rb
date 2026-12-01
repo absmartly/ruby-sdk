@@ -954,6 +954,118 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
+    # An exposure the publisher queues during an accepted multi-request publish stays queued: the
+    # helper dequeues the sent requests by identity and flush removes no prefix after it.
+    it "keeps an exposure queued during an accepted split publish" do
+      context = nil
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        sent << (e.exposures&.map(&:name) || [])
+        context.treatment("exp_unit") if sent.length == 1
+        OpenStruct.new(success?: true)
+      end
+      context = build_context(data_of([switchback, unit_experiment(2, "exp_unit")]), units: { UNIT_TYPE => UID },
+                                                                                       provider: provider, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      context.publish
+      expect(sent.length).to eq(2)
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(sent.flatten).to include("exp_unit")
+    end
+
+    # An exposure the drop logger queues, when the batch held nothing but the dropped exposure,
+    # stays queued.
+    it "keeps an exposure queued by the drop logger when nothing else is sent" do
+      undupable = Class.new(Hash) do
+        def dup
+          raise "no dup"
+        end
+      end
+      geo = undupable.new
+      geo.store("city", +"Lisboa")
+      context = nil
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        sent << (e.exposures&.map(&:name) || [])
+        OpenStruct.new(success?: true)
+      end
+      queued = false
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, data|
+        next unless type == ContextEventLogger::EVENT_TYPE::ERROR && data.to_s.include?("dropped") && !queued
+
+        queued = true
+        context.treatment("exp_unit")
+      end
+      context = build_context(data_of([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" }),
+                                       unit_experiment(2, "exp_unit")]),
+                              units: { UNIT_TYPE => UID }, provider: provider, publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", geo)
+      context.treatment("exp_sb")
+      geo["city"].replace("Faro")
+      context.publish
+      expect(queued).to be(true)
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(sent.flatten).to eq(["exp_unit"])
+    end
+
+    # A Timeout around a switchback read whose clock blocks still fires promptly.
+    it "lets a Timeout interrupt a blocking clock on a switchback read" do
+      armed = false
+      slow = Object.new
+      slow.define_singleton_method(:call) do
+        sleep 3 if armed
+        ANCHOR + 10
+      end
+      config = ContextConfig.create
+      config.set_units(UNIT_TYPE => UID)
+      config.set_attributes("city" => "Lisboa")
+      context = Context.create(slow, config, ready(data_of([switchback])), provider, SwitchbackSpecSupport::Publisher.new,
+                               nil, DefaultVariableParser.new, AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      armed = true
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect { Timeout.timeout(0.2) { context.treatment("exp_sb") } }.to raise_error(Timeout::Error)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1.5
+      # The interrupted read left nothing registered: the next read serves and exposes.
+      armed = false
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
+    # A switchback read keeps the caller's deferred interrupt mask, as an ordinary read does.
+    it "keeps the caller's interrupt mask on a switchback read" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      stop = Class.new(StandardError)
+      log = []
+      ready_q = Queue.new
+      go = Queue.new
+      thread = Thread.new do
+        Thread.handle_interrupt(Object => :never) do
+          ready_q << true
+          go.pop
+          context.peek_treatment("exp_sb")
+          log << :read_returned
+        end
+      rescue stop
+        log << :raised_after_mask
+      end
+      Timeout.timeout(5) { ready_q.pop }
+      thread.raise(stop)
+      go << true
+      expect(thread.join(5)).not_to be_nil
+      expect(log).to eq(%i[read_returned raised_after_mask])
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do

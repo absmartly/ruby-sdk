@@ -53,14 +53,12 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
-  # Interrupt masks for the clock guard, frozen so the masks themselves are
-  # not allocated per read.
+  # The clock guard's interrupt mask, frozen so it is not allocated per read.
   DEFER_INTERRUPTS = { Object => :never }.freeze
-  ALLOW_INTERRUPTS = { Object => :immediate }.freeze
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK,
-                   :DEFER_INTERRUPTS, :ALLOW_INTERRUPTS
+                   :DEFER_INTERRUPTS
 
   attr_reader :pending_count
 
@@ -1443,17 +1441,17 @@ class Context
       # registration. Registration and release run with interrupts deferred,
       # and the release is in the ensure of the scope that registered, so an
       # interrupt can't leave this fiber registered (which would make its
-      # next read serve control with no exposure); the supplied clock itself
-      # stays interruptible. Only switchback reads take this path.
-      Thread.handle_interrupt(DEFER_INTERRUPTS) do
-        primary = switchback_register(fiber)
+      # next read serve control with no exposure). The supplied clock runs
+      # under the caller's own interrupt mask: interruptible by default, and
+      # still deferred when the caller deferred interrupts.
+      primary = nil
+      begin
+        Thread.handle_interrupt(DEFER_INTERRUPTS) { primary = switchback_register(fiber) }
         return nil if primary.nil?
 
-        begin
-          Thread.handle_interrupt(ALLOW_INTERRUPTS) { now_millis }
-        ensure
-          switchback_release(fiber, primary)
-        end
+        now_millis
+      ensure
+        Thread.handle_interrupt(DEFER_INTERRUPTS) { switchback_release(fiber, primary) } unless primary.nil?
       end
     end
 
