@@ -662,6 +662,135 @@ module ContextSwitchbackReviewSpec
       expect(cities.last).to eq("Lisboa")
     end
 
+    def bodies_publisher(bodies, fail_first: false)
+      # The name as the JSON writer publishes it.
+      json_name = lambda do |name|
+        text = name.to_s
+        text = text.dup.force_encoding("UTF-8") if text.encoding == Encoding::BINARY
+        JSON.parse(JSON.generate([text]))[0]
+      end
+      calls = 0
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        calls += 1
+        bodies << [e.exposures&.map(&:name), e.goals&.map(&:name),
+                   e.attributes&.map { |a| [json_name.call(a.name), a.value.is_a?(Hash) ? a.value["city"] : a.value.dup, a.set_at] }]
+        fail_first && calls == 1 ? OpenStruct.new(success?: false, status: 503) : OpenStruct.new(success?: true)
+      end
+      publisher
+    end
+
+    # The read's snapshot copies a cluster source named in UTF-16 too.
+    it "keeps a UTF-16-named cluster value served when the caller changes it in place" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: bodies_publisher(bodies))
+      clock.now = ANCHOR + 10
+      city = +"Lisboa"
+      context.set_attribute("city".encode("UTF-16LE"), city)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      city.replace("Faro")
+      context.publish
+      exposure_body = bodies.find { |names, _, _| names&.include?("exp_sb") }
+      expect(exposure_body).not_to be_nil
+      expect(exposure_body[2].select { |n, _, _| n == "city" }.map { |_, v, _| v }).to eq(["Lisboa"])
+    end
+
+    # The rewind fallback drops a later UTF-16-named value of the cluster source.
+    it "drops a later UTF-16-named cluster value the read skipped from the fallback body" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: bodies_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      clock.now = ANCHOR + 50
+      context.set_attribute("city".encode("UTF-16LE"), "Faro")
+      clock.now = ANCHOR + 30
+      expect(context.peek_treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      clock.now = ANCHOR + 60
+      context.treatment("exp_sb")
+      context.publish
+      exposure_body = bodies.find { |names, _, _| names&.include?("exp_sb") }
+      expect(exposure_body).not_to be_nil
+      expect(exposure_body[2]).to eq([["city", "Lisboa", ANCHOR + 10]])
+    end
+
+    # A rejected lone request still dequeues the exposure the planner dropped, so it is logged once.
+    it "dequeues a dropped exposure when the lone remaining request is rejected" do
+      undupable = Class.new(Hash) do
+        def dup
+          raise "no dup"
+        end
+      end
+      geo = undupable.new
+      geo.store("city", +"Lisboa")
+      bodies = []
+      errors = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, data|
+        errors << data if type == ContextEventLogger::EVENT_TYPE::ERROR && data.is_a?(String)
+      end
+      context = build_context(data_of([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })]),
+                              units: { UNIT_TYPE => UID }, provider: provider,
+                              publisher: bodies_publisher(bodies, fail_first: true), logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", geo)
+      context.treatment("exp_sb")
+      geo["city"].replace("Faro")
+      context.track("goal")
+      context.publish
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(errors.count { |e| e.include?("dropped") }).to eq(1)
+    end
+
+    # An interrupt posted as a fully delivered split publish dequeues can't leave it queued.
+    it "keeps a fully delivered split publish dequeued when an interrupt lands on the removal" do
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, e|
+        sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
+        OpenStruct.new(success?: true)
+      end
+      context = split_publish_context(publisher)
+      stop = Class.new(StandardError)
+      me = Thread.current
+      allow(context).to receive(:remove_published).and_wrap_original do |original, *args|
+        me.raise(stop.new)
+        original.call(*args)
+      end
+      expect { context.publish }.to raise_error(stop)
+      expect(context.pending_count).to eq(0)
+      context.publish
+      expect(sent.length).to eq(2)
+    end
+
+    # A binary name holding UTF-8 text is published as that text, so a same-millisecond binary
+    # "città" after the read is the Collector's later "città": the exposure goes in a request of its
+    # own with the value that was served.
+    it "matches a binary UTF-8 cluster name by its published text" do
+      bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "città" })],
+                               attributes: {}, publisher: bodies_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("città", "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.set_attribute("città".b, "Faro")
+      context.track("goal")
+      context.publish
+      exposure_body = bodies.find { |names, _, _| names&.include?("exp_sb") }
+      expect(exposure_body[1]).to be_nil
+      expect(exposure_body[2].select { |n, _, _| n == "città" }.map { |_, v, _| v }.last).to eq("Lisboa")
+    end
+
+    # An attribute name with invalid bytes has no JSON text: it never matches a cluster path and
+    # never fails a switchback read.
+    it "ignores a cluster attribute name with invalid bytes" do
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute("ci\xFFty".dup.force_encoding("UTF-8"), "Faro")
+      context.set_attribute("city", "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do

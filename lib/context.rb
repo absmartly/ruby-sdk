@@ -2113,14 +2113,21 @@ class Context
     # UTF-8 form never match a cluster path.
     def cluster_name(name)
       text = name.to_s
-      unless text.encoding == Encoding::UTF_8 || text.ascii_only?
-        text = begin
+      unless text.ascii_only?
+        text = if text.encoding == Encoding::BINARY
+          # Published as UTF-8 text when the bytes are valid UTF-8 (as values are).
+          text.dup.force_encoding(Encoding::UTF_8)
+        elsif text.encoding != Encoding::UTF_8
           text.encode(Encoding::UTF_8)
-        rescue EncodingError
-          return nil
+        else
+          text
         end
       end
       text.strip
+    rescue EncodingError
+      # Invalid bytes have no JSON text (strip raises on them), so the name
+      # matches no path rather than failing the read.
+      nil
     end
 
     # The attribute the Collector records with an exposure at now: among those
