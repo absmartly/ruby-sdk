@@ -9,7 +9,7 @@ Adds switchback experiments on top of 1.4.0, without breaking it: every 1.4.0 cl
 
 ### Changed
 - Experiments with `randomizationType: "switchback"` are served as switchbacks. 1.4.0 served a switchback that has a `unitType` as an ordinary experiment on that unit (a sticky variant that ignores clusters and periods). Who moves: units in running switchback experiments, which move to their cluster's schedule; their exposures move to the serving unit and to one per period while the assignment is unchanged.
-- When `publish` sends a switchback exposure in a request of its own (see Added), the event logger receives one `"publish"` event per request delivered (a failed request logs an `"error"` event instead and stops the call; delivered requests are not sent again), so one `publish` call can log more than one. Payloads without such an exposure still send one request per `publish`, and none when nothing is queued.
+- When `publish` sends a switchback exposure in a request of its own (see Added), the event logger receives one `"publish"` event per request delivered (a failed request logs an `"error"` event instead and stops `publish` and `finalize`, while `close` drops only that request and sends the rest; delivered requests are not sent again), so one `publish` call can log more than one. Payloads without such an exposure still send one request per `publish`, and none when nothing is queued.
 - The `X-Agent` header is now `absmartly-ruby-sdk/1.5.0`.
 
 ### Fixed

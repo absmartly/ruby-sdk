@@ -80,6 +80,55 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
+    # The variable walk, too, reads the clock only once it reaches a switchback.
+    it "lets a clock read an ordinary variable next to a switchback" do
+      context = nil
+      depth = 0
+      reentrant = Object.new
+      reentrant.define_singleton_method(:call) do
+        depth += 1
+        raise "clock re-entered #{depth} times" if depth > 5
+
+        begin
+          context.variable_value("unit.key", -1) unless context.nil?
+          ANCHOR + 10
+        ensure
+          depth -= 1
+        end
+      end
+      unit = unit_experiment(2, "exp_unit").merge(variants: [{ name: "A", config: '{"unit.key":0}' },
+                                                              { name: "B", config: '{"unit.key":1}' }])
+      config = ContextConfig.create
+      config.set_units(UNIT_TYPE => UID)
+      context = Context.create(reentrant, config, ready(data_of([switchback, unit])), nil,
+                               SwitchbackSpecSupport::Publisher.new, nil, DefaultVariableParser.new,
+                               AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      expect { context.variable_value("unit.key", -1) }.not_to raise_error
+      expect(context.pending_count).to eq(1)
+    end
+
+    # Restarting the walk to take its clock reading is not an overtaken walk: two refreshes during
+    # a switchback variable read still leave it a walk to finish.
+    it "does not count the clock restart against the walk's attempts" do
+      variant_config = [{ name: "A", config: '{"sb.key":0}' }, { name: "B", config: '{"sb.key":1}' }]
+      context = create_context([switchback(variants: variant_config)])
+      clock.now = ANCHOR + 10
+      expected = context.peek_variable_value("sb.key", -1)
+      # Each of the first two walks is overtaken by a refresh that lands after it read the state;
+      # with the clock restart the third walk still runs.
+      refreshes = 0
+      allow(context).to receive(:variable_assignment).and_wrap_original do |original, *args|
+        result = original.call(*args)
+        if refreshes < 2 && !result.equal?(Context.const_get(:NEEDS_CLOCK))
+          refreshes += 1
+          refresh_to(context, [switchback(variants: variant_config)])
+        end
+        result
+      end
+      expect(context.variable_value("sb.key", -1)).to eq(expected)
+      expect(refreshes).to eq(2)
+    end
+
     # A direct queue_exposure call stamps its own reading, not the peek's.
     it "stamps a direct queue_exposure of a peeked slot with the call's own reading" do
       context = create_context([switchback])
@@ -106,6 +155,30 @@ module ContextSwitchbackReviewSpec
       context.close
       expect(attempts.map { |e| [e.goals&.length.to_i, e.exposures&.length.to_i] }).to eq([[1, 0], [0, 1]])
       expect(context.closed?).to be(true)
+    end
+
+    # The rejected request close dropped stays dropped when a later request raises, so a retry
+    # never resends (and double counts) it; the drop is logged as an error.
+    it "keeps close's dropped request dropped when a later request raises" do
+      errors = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |type, data| errors << data if type == ContextEventLogger::EVENT_TYPE::ERROR }
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        next OpenStruct.new(success?: false, status: 503) if event.goals&.any?
+
+        raise "switchback request failed"
+      end
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, provider: provider,
+                                                     publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      expect { context.close }.to raise_error("switchback request failed")
+      expect(context.pending_count).to eq(1)
+      expect(errors).to eq(["Publish failed (status=503)", "switchback request failed"])
     end
 
     # The request carries the cluster value its check saw, even if the caller changes the set
