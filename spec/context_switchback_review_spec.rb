@@ -80,6 +80,52 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
+    # A clock that reads the same switchback it is timing must not recurse: the nested read (made
+    # while this context's clock reading is in progress on this thread) serves control, or the
+    # default value, without an exposure, and the outer read is resolved and exposed once.
+    %i[treatment peek_treatment variable_value].each do |api|
+      it "does not recurse when the clock reads the switchback with #{api}" do
+        context = nil
+        nested = []
+        depth = 0
+        reentrant = Object.new
+        reentrant.define_singleton_method(:call) do
+          depth += 1
+          raise "clock re-entered #{depth} times" if depth > 5
+
+          begin
+            unless context.nil?
+              nested << case api
+                        when :treatment then context.treatment("exp_sb")
+                        when :peek_treatment then context.peek_treatment("exp_sb")
+                        else context.variable_value("sb.key", -1)
+              end
+            end
+            ANCHOR + 10
+          ensure
+            depth -= 1
+          end
+        end
+        variants = [{ name: "A", config: '{"sb.key":0}' }, { name: "B", config: '{"sb.key":1}' }]
+        config = ContextConfig.create
+        config.set_units(UNIT_TYPE => UID)
+        config.set_attributes("city" => "Lisboa")
+        context = Context.create(reentrant, config, ready(data_of([switchback(variants: variants)])), nil,
+                                 SwitchbackSpecSupport::Publisher.new, nil, DefaultVariableParser.new,
+                                 AudienceMatcher.new(DefaultAudienceDeserializer.new))
+        outer = case api
+                when :treatment then context.treatment("exp_sb")
+                when :peek_treatment then context.peek_treatment("exp_sb")
+                else context.variable_value("sb.key", -1)
+        end
+        expect(outer).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        expect(nested).to eq([api == :variable_value ? -1 : 0])
+        expect(context.pending_count).to eq(api == :peek_treatment ? 0 : 1)
+        # Nothing of the guard is left on the thread.
+        expect(Thread.current.keys.grep(/absmartly/).map { |k| Thread.current[k] }.compact).to eq([])
+      end
+    end
+
     # The variable walk, too, reads the clock only once it reaches a switchback.
     it "lets a clock read an ordinary variable next to a switchback" do
       context = nil

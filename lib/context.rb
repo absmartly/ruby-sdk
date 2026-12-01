@@ -53,9 +53,13 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
+  # Fiber-local: the contexts whose clock this thread is reading for a
+  # switchback read.
+  SWITCHBACK_READING = :__absmartly_switchback_reading
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
-                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK
+                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK,
+                   :SWITCHBACK_READING
 
   attr_reader :pending_count
 
@@ -289,7 +293,11 @@ class Context
       # experiment keeps 1.4.0's claim-first path, so a clock that reads it is
       # not re-entered.
       if assignment.nil?
-        now = now_millis
+        now = switchback_reading
+        # Called from this context's own clock while it reads it for a
+        # switchback: control, with no exposure, instead of recursing.
+        return 0 if now.nil?
+
         next
       end
       # set_unit may evict it between the lookup and the exposure claim:
@@ -1333,7 +1341,36 @@ class Context
     # reading instead, so the caller takes the reading it also exposes with.
     def assignment(experiment_name, now = nil, defer_clock = false)
       @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) } ||
-        (defer_clock ? nil : assignment(experiment_name, now_millis))
+        (defer_clock ? nil : switchback_peek(experiment_name))
+    end
+
+    # A switchback looked up without a reading: resolved at one taken now, or,
+    # from this context's own clock while it is read for a switchback, a
+    # control placeholder that is never cached or exposed.
+    def switchback_peek(experiment_name)
+      now = switchback_reading
+      return assignment(experiment_name, now) unless now.nil?
+
+      placeholder = Assignment.new
+      placeholder.name = experiment_name.to_s
+      placeholder.exposed = true
+      placeholder
+    end
+
+    # The clock reading a switchback read is resolved and exposed at, or nil
+    # when this thread is already reading this context's clock for one (the
+    # clock called back into a switchback read), so the read does not recurse.
+    def switchback_reading
+      readers = (Thread.current[SWITCHBACK_READING] ||= {}.compare_by_identity)
+      return nil if readers.key?(self)
+
+      readers[self] = true
+      begin
+        now_millis
+      ensure
+        readers.delete(self)
+        Thread.current[SWITCHBACK_READING] = nil if readers.empty?
+      end
     end
 
     # nil for a switchback when now is nil.
@@ -1521,7 +1558,11 @@ class Context
         winner = variable_assignment(key, expose, state, now)
         if @switchbacks && winner.equal?(NEEDS_CLOCK)
           attempts -= 1
-          now = now_millis
+          now = switchback_reading
+          # From this context's own clock while it reads it for a switchback:
+          # the default, with no exposure, instead of recursing.
+          return default_value if now.nil?
+
           next
         end
         visited = nil
