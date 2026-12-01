@@ -571,6 +571,97 @@ module ContextSwitchbackReviewSpec
       threads&.each { |t| t.kill if t.alive? }
     end
 
+    # A timeout in the success callback of a single-request switchback publish keeps the accepted
+    # request out of the queue: a retry sends nothing again.
+    it "does not resend an accepted single switchback request after a timeout in its callback" do
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        sent << [event.goals&.map(&:name), event.exposures&.map(&:name)]
+        OpenStruct.new(success?: true)
+      end
+      slept = false
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        if type == ContextEventLogger::EVENT_TYPE::PUBLISH && !slept
+          slept = true
+          sleep 5
+        end
+      end
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, provider: provider,
+                                                     attributes: { "city" => "Lisboa" },
+                                                     publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.track("goal")
+      expect { Timeout.timeout(0.5) { context.publish } }.to raise_error(Timeout::Error)
+      expect(context.pending_count).to eq(0)
+      context.publish
+      expect(sent).to eq([[["goal"], ["exp_sb"]]])
+    end
+
+    # A cluster value the SDK could not copy (its dup raises) and the caller then changed in place:
+    # the exposure is never sent with the changed cluster. It goes with the served one, or not at
+    # all, and the failure is logged.
+    it "never sends an exposure with a cluster the planner rejected" do
+      undupable = Class.new(Hash) do
+        def dup
+          raise "no dup"
+        end
+      end
+      geo = undupable.new
+      geo.store("city", +"Lisboa")
+      bodies = []
+      errors = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        bodies << [event.exposures&.map(&:variant), event.attributes&.map { |a| a.value.is_a?(Hash) ? a.value["city"] : a.value }]
+        OpenStruct.new(success?: true)
+      end
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |type, data| errors << data if type == ContextEventLogger::EVENT_TYPE::ERROR }
+      context = build_context(data_of([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })]),
+                              units: { UNIT_TYPE => UID }, provider: provider, publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", geo)
+      served = context.treatment("exp_sb")
+      expect(served).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      geo["city"].replace("Faro")
+      context.track("goal")
+      context.publish
+      sent_with_exposure = bodies.select { |variants, _| variants&.any? }
+      sent_with_exposure.each { |_, cities| expect(cities).not_to include("Faro") }
+      # Dropped, logged, and out of the queue; the goal was still sent.
+      expect(sent_with_exposure).to be_empty
+      expect(errors).to include("Switchback exposure exp_sb dropped: its served cluster can't be published")
+      expect(bodies.flat_map { |variants, _| variants || [] }).to be_empty
+      expect(context.pending_count).to eq(0)
+    end
+
+    # Cluster attribute names are compared as their serialized text: a UTF-16 "city" set in the
+    # same millisecond after the read is the Collector's later "city", so the exposure goes in a
+    # request of its own with the value that was served.
+    it "matches cluster attribute names by their serialized text" do
+      bodies = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        bodies << [event.exposures&.map(&:name), event.attributes&.map { |a| [a.name.to_s.encode("UTF-8"), a.value] }]
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      served = context.treatment("exp_sb")
+      context.set_attribute("city".encode("UTF-16LE"), "Faro")
+      context.track("goal")
+      context.publish
+      exposure_body = bodies.find { |names, _| names&.include?("exp_sb") }
+      cities = exposure_body[1].select { |name, _| name == "city" }.map(&:last)
+      expect(served).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      # The Collector's same-millisecond tie goes to the last "city" in the body.
+      expect(cities.last).to eq("Lisboa")
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do

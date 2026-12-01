@@ -702,6 +702,7 @@ class Context
           end
 
           event = nil
+          dequeued = false
           if switchback_exposures.nil?
             event = publish_event(now_millis, @units, @attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
@@ -713,8 +714,8 @@ class Context
               raise
             end
           else
-            event, response = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
-                                                       drop_rejected)
+            event, response, dequeued = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
+                                                                 drop_rejected)
           end
 
           if event.nil?
@@ -724,18 +725,13 @@ class Context
             Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
             response
           elsif publish_failed?(response)
-            if response.is_a?(Exception)
-              log_error(response)
-            elsif response.respond_to?(:exception) && response.exception
-              log_error(response.exception)
-            else
-              log_error(StandardError.new("Publish failed (status=#{response.respond_to?(:status) ? response.status : 'unknown'})"))
-            end
+            log_publish_failure(response)
             remove_published(sent) if drop_rejected
             response
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
-            remove_published(sent)
+            # A lone switchback request was dequeued before the logger ran.
+            remove_published(sent) unless dequeued
             # Claim a deferred close while still holding the lock, so only this
             # successful publish can carry it out; a request made by another
             # thread after a rejected publish waits for its own success.
@@ -850,10 +846,12 @@ class Context
     # clock rewind) is sent in a request of its own, with the units and
     # attributes its period read. Requests go in order and stop at the first
     # failure (close, with drop_rejected, drops the rejected request's events
-    # and sends the rest). Returns [event, response]: the single request's
-    # event, or nil once more than one request was attempted (each logged);
-    # on a failure that stops the call, the failed request's event and
-    # response.
+    # and sends the rest). Returns [event, response, dequeued]: the single
+    # request's event (dequeued is true once it was accepted and removed from
+    # the queue before flush logs it), or nil once more than one request was
+    # attempted (each logged); on a failure that stops the call, the failed
+    # request's event and response. An exposure whose served cluster can't be
+    # rebuilt is dropped and logged, never sent with another cluster.
     def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
       published_at = now_millis
       response = nil
@@ -873,14 +871,27 @@ class Context
         events << publish_event(published_at, units, attributes, batch_exposures, achievements)
         members << batch_exposures + achievements
       end
-      separate&.each do |exposure, (served_units, served)|
+      unattributable = nil
+      separate&.each do |exposure, payload|
+        if payload.nil?
+          (unattributable ||= []) << exposure
+          next
+        end
+
+        served_units, served = payload
         # Copies, so a publisher that changes a value in place can't change
         # the slot's cached cluster (or what a retry is credited to).
         events << publish_event(published_at, served_units, copy_attributes(served), [exposure], [])
         members << [exposure]
       end
+      unattributable&.each do |exposure|
+        log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
+      end
+      # Nothing else to send: flush dequeues the whole batch.
+      return [nil, nil, false] if events.empty?
 
-      done = []
+      # Dropped exposures count as done, so every cleanup path dequeues them.
+      done = unattributable.nil? ? [] : [unattributable]
       complete = false
       begin
         events.each_with_index do |event, i|
@@ -892,7 +903,14 @@ class Context
           end
           if events.length == 1
             complete = true
-            return [event, response]
+            # Accepted: dequeued (masked) before flush runs the logger, so a
+            # cancellation in that callback can't resend it.
+            unless publish_failed?(response)
+              Thread.handle_interrupt(Object => :never) { remove_delivered(sent, members + done) }
+              return [event, response, true]
+            end
+            Thread.handle_interrupt(Object => :never) { remove_delivered(sent, done) } unless done.empty?
+            return [event, response, false]
           end
 
           failed = publish_failed?(response)
@@ -935,7 +953,7 @@ class Context
     def attributes_copying(roots)
       @attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
-        if roots.include?(attribute.name.to_s.strip)
+        if roots.include?(cluster_name(attribute.name))
           Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
         elsif name.equal?(attribute.name)
           attribute
@@ -983,8 +1001,10 @@ class Context
         next if assignment.nil? || assignment.serving.status != Absmartly::Switchback::Serving::ELIGIBLE
         next if served_at?(assignment, exposure.exposed_at, batch_units, attributes)
 
-        payload = served_payload(assignment, exposure.exposed_at)
-        (separate ||= {}.compare_by_identity)[exposure] = payload unless payload.nil?
+        # nil when the served cluster can't be rebuilt either (a value the
+        # SDK could not copy and the caller changed afterwards): the exposure
+        # is then never sent, rather than sent with a cluster known to be wrong.
+        (separate ||= {}.compare_by_identity)[exposure] = served_payload(assignment, exposure.exposed_at)
       end
       separate
     end
@@ -1007,7 +1027,7 @@ class Context
       clamped = read.filter_map do |a|
         if selected.include?(a)
           a.set_at > exposed_at ? Attribute.new(a.name, a.value, exposed_at) : a
-        elsif !roots.include?(a.name.to_s.strip)
+        elsif !roots.include?(cluster_name(a.name))
           a
         end
       end
@@ -2088,13 +2108,28 @@ class Context
       copies[value] = value
     end
 
+    # An attribute name as the published JSON writes it (UTF-8 text, so a
+    # UTF-16 "city" is the Collector's "city"), trimmed. Names that have no
+    # UTF-8 form never match a cluster path.
+    def cluster_name(name)
+      text = name.to_s
+      unless text.encoding == Encoding::UTF_8 || text.ascii_only?
+        text = begin
+          text.encode(Encoding::UTF_8)
+        rescue EncodingError
+          return nil
+        end
+      end
+      text.strip
+    end
+
     # The attribute the Collector records with an exposure at now: among those
     # set at or before now with that (trimmed) name, the latest setAt, and on a
     # tie the one set last. System attributes are never read.
     def latest_attribute(name, now, attributes)
       selected = nil
       attributes.each do |attribute|
-        next unless attribute.set_at <= now && attribute.name.to_s.strip == name
+        next unless attribute.set_at <= now && cluster_name(attribute.name) == name
         selected = attribute if selected.nil? || attribute.set_at >= selected.set_at
       end
       selected

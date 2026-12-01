@@ -13,7 +13,7 @@ require "uri"
 # PUT /context (track -> publish). Asserts the wire contract.
 class LocalTestServer
   attr_reader :port, :requests
-  attr_accessor :put_status
+  attr_accessor :put_status, :context_body
 
   def initialize
     @server = TCPServer.new("127.0.0.1", 0)
@@ -55,7 +55,7 @@ class LocalTestServer
 
     if method == "GET"
       status_line = "200 OK"
-      response_body = '{"experiments":[]}'
+      response_body = @mutex.synchronize { @context_body } || '{"experiments":[]}'
     else
       status = @mutex.synchronize { @put_status }
       status_line = status == 200 ? "200 OK" : "#{status} Service Unavailable"
@@ -100,6 +100,45 @@ RSpec.describe "Local server integration (real HTTP)" do
     get_req = server.requests.find { |r| r[:method] == "GET" }
     put_req = server.requests.find { |r| r[:method] == "PUT" }
     expect([get_req, put_req].map { |r| r[:headers]["x-application-version"] }).to eq(%w[42 42])
+  end
+
+  # A switchback exposure whose cluster attribute changed after it was served goes in a PUT of
+  # its own carrying the served value, while the goal's PUT carries the current one.
+  it "sends a split switchback exposure with its served cluster over real HTTP" do
+    anchor = (Time.now.to_i * 1000 / 3_600_000) * 3_600_000
+    server.context_body = JSON.generate(experiments: [{
+      id: 1, name: "exp_sb", unitType: "store_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
+      variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
+      trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "website" }],
+      randomizationType: "switchback", switchbackClusters: { store_id: "city" },
+      switchbackStartAt: anchor, switchbackPeriodMs: 3_600_000
+    }])
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
+    context_config = ContextConfig.create
+    context_config.set_unit("store_id", "s1")
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    # One fixed millisecond for the reads and writes below (the default HTTP client and publisher
+    # are still real), so the later "city" wins the Collector's same-millisecond tie.
+    fixed = anchor + 10
+    allow(Process).to receive(:clock_gettime).and_call_original
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond).and_return(fixed)
+    context.set_attribute("city", "Lisboa")
+    context.treatment("exp_sb")
+    context.set_attribute("city", "Faro")
+    context.track("payment", { value: 99 })
+    context.publish
+
+    puts_ = server.requests.select { |r| r[:method] == "PUT" }.map { |r| JSON.parse(r[:body]) }
+    expect(puts_.length).to eq(2)
+    goal_body = puts_.find { |b| b["goals"] }
+    exposure_body = puts_.find { |b| b["exposures"] }
+    expect(goal_body["exposures"]).to be_nil
+    expect(exposure_body["goals"]).to be_nil
+    expect(exposure_body["exposures"].map { |e| e["name"] }).to eq(["exp_sb"])
+    cities = ->(body) { body["attributes"].select { |a| a["name"] == "city" }.map { |a| a["value"] } }
+    expect(cities.call(exposure_body)).to eq(["Lisboa"])
+    expect(cities.call(goal_body)).to include("Faro")
   end
 
   it "performs a real GET /context and PUT /context against a local server" do
