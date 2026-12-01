@@ -128,6 +128,60 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    %i[treatment peek_treatment variable_value].each do |api|
+      [true, false].each do |primary_finishes_first|
+        it "guards and cleans up overlapping #{api} readers (primary finishes first: #{primary_finishes_first})" do
+          context = nil
+          armed = false
+          nested = []
+          calls = Hash.new(0)
+          depths = Hash.new(0)
+          read = lambda do
+            api == :variable_value ? context.variable_value("sb.key", -1) : context.public_send(api, "exp_sb")
+          end
+          reader_clock = Object.new
+          reader_clock.define_singleton_method(:call) do
+            if armed
+              fiber = Fiber.current
+              depths[fiber] += 1
+              raise "clock recursively entered" if depths[fiber] > 1
+
+              begin
+                calls[fiber] += 1
+                Fiber.yield(:clock)
+                nested << read.call
+              ensure
+                depths[fiber] -= 1
+              end
+            end
+            ANCHOR + 10
+          end
+          config = ContextConfig.create
+          config.set_units(UNIT_TYPE => UID)
+          config.set_attributes("city" => "Lisboa")
+          variants = [{ name: "A", config: '{"sb.key":0}' }, { name: "B", config: '{"sb.key":1}' }]
+          context = Context.create(reader_clock, config, ready(data_of([switchback(variants: variants)])), nil,
+                                   SwitchbackSpecSupport::Publisher.new, nil, DefaultVariableParser.new,
+                                   AudienceMatcher.new(DefaultAudienceDeserializer.new))
+          primary = Fiber.new { read.call }
+          secondary = Fiber.new { [read.call, read.call] }
+          armed = true
+          expect(primary.resume).to eq(:clock)
+          expect(secondary.resume).to eq(:clock)
+          primary.resume if primary_finishes_first
+          # Secondary completes once, then starts another read in that same fiber.
+          expect(secondary.resume).to eq(:clock)
+          values = secondary.resume
+          expect(values).to eq([draw("Lisboa", 0, SEED_HI, SEED_LO, 2)] * 2)
+          expect(calls[secondary]).to eq(2)
+          primary.resume unless primary_finishes_first
+          expect(nested).to eq([api == :variable_value ? -1 : 0] * 3)
+          expect(context.instance_variable_get(:@switchback_readers)).to be_empty
+          expect(context.instance_variable_get(:@switchback_reader)).to be_nil
+        end
+      end
+    end
+
     # The variable walk, too, reads the clock only once it reaches a switchback.
     it "lets a clock read an ordinary variable next to a switchback" do
       context = nil
@@ -300,11 +354,23 @@ module ContextSwitchbackReviewSpec
       context.track("goal")
       matcher.context = context
       reader = Thread.new { context.treatment("exp_unit") }
-      inside.pop
-      flusher = Thread.new { context.publish }
-      # Let the flusher reach the publish lock before the matcher publishes.
-      sleep 0.2
+      Timeout.timeout(5) { inside.pop }
+      planning = Queue.new
+      proceed = Queue.new
+      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
+        if Thread.current[:publishing_probe]
+          planning << true
+          proceed.pop
+        end
+        original.call(*args)
+      end
+      flusher = Thread.new do
+        Thread.current[:publishing_probe] = true
+        context.publish
+      end
+      Timeout.timeout(5) { planning.pop }
       go << true
+      proceed << true
       expect(reader.join(5)).not_to be_nil, "reader thread deadlocked"
       expect(flusher.join(5)).not_to be_nil, "publishing thread deadlocked"
       # Everything queued before the reads was published; the unit read's own exposure is queued

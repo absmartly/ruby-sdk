@@ -1382,7 +1382,7 @@ class Context
       # thread's, is not a re-entry. The first reader is held in an ivar and
       # only concurrent ones go to the Hash, so a read allocates nothing.
       reader = @switchback_reader
-      return nil if fiber.equal?(reader) || (!reader.nil? && @switchback_readers.key?(fiber))
+      return nil if fiber.equal?(reader) || @switchback_readers.key?(fiber)
 
       if reader.nil?
         @switchback_reader = fiber
