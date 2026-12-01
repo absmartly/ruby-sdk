@@ -1066,6 +1066,67 @@ module ContextSwitchbackReviewSpec
       expect(log).to eq(%i[read_returned raised_after_mask])
     end
 
+    # An interrupt posted as the guard starts its release is deferred until the release is done.
+    it "releases the clock guard before an interrupt posted at release time is delivered" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      stop = Class.new(StandardError)
+      me = Thread.current
+      calls = 0
+      guard = context.instance_variable_get(:@switchback_guard)
+      allow(guard).to receive(:synchronize).and_wrap_original do |original, &block|
+        calls += 1
+        me.raise(stop.new) if calls == 2
+        original.call(&block)
+      end
+      expect { context.treatment("exp_sb") }.to raise_error(stop)
+      expect(context.instance_variable_get(:@switchback_reader)).to be_nil
+      expect(context.instance_variable_get(:@switchback_readers)).to be_empty
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
+    # A concurrent (secondary) reader whose clock re-enters twice stays guarded for the second
+    # re-entry: a nested read never clears the outer reader's registration.
+    it "keeps a secondary reader guarded across two re-entries" do
+      context = nil
+      armed = false
+      depth = Hash.new(0)
+      nested = []
+      two_reads = Object.new
+      two_reads.define_singleton_method(:call) do
+        if armed
+          fiber = Fiber.current
+          depth[fiber] += 1
+          raise "clock recursively entered" if depth[fiber] > 1
+
+          begin
+            Fiber.yield(:clock)
+            2.times { nested << context.treatment("exp_sb") }
+          ensure
+            depth[fiber] -= 1
+          end
+        end
+        ANCHOR + 10
+      end
+      config = ContextConfig.create
+      config.set_units(UNIT_TYPE => UID)
+      config.set_attributes("city" => "Lisboa")
+      context = Context.create(two_reads, config, ready(data_of([switchback])), nil,
+                               SwitchbackSpecSupport::Publisher.new, nil, DefaultVariableParser.new,
+                               AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      armed = true
+      primary = Fiber.new { context.treatment("exp_sb") }
+      secondary = Fiber.new { context.treatment("exp_sb") }
+      expect(primary.resume).to eq(:clock)
+      expect(secondary.resume).to eq(:clock)
+      expect(secondary.resume).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(primary.resume).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(nested).to eq([0, 0, 0, 0])
+      expect(context.instance_variable_get(:@switchback_readers)).to be_empty
+      expect(context.instance_variable_get(:@switchback_reader)).to be_nil
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do
