@@ -1328,14 +1328,12 @@ class Context
     # which would reset their exposed flag and expose them again.
     # now is the caller's clock reading, so a switchback's period, its cluster
     # attributes and its exposure's exposedAt all agree; without one, the
-    # clock is read, outside the lock, once a switchback is found; with
-    # defer_clock nil is returned instead, so the caller takes the reading it
-    # also exposes with.
+    # clock is read, outside the lock, once a switchback is found.
+    # With defer_clock, nil is returned for a switchback found without a
+    # reading instead, so the caller takes the reading it also exposes with.
     def assignment(experiment_name, now = nil, defer_clock = false)
-      found = @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) }
-      return found if !found.nil? || defer_clock
-
-      assignment(experiment_name, now_millis)
+      @assignment_mutex.synchronize { cached_or_new_assignment(experiment_name, @state, now) } ||
+        (defer_clock ? nil : assignment(experiment_name, now_millis))
     end
 
     # nil for a switchback when now is nil.
@@ -1521,7 +1519,7 @@ class Context
         # resolves shares a reading and an ordinary walk reads no clock
         # before its claim; the walk then starts again with that reading.
         winner = variable_assignment(key, expose, state, now)
-        if winner.equal?(NEEDS_CLOCK)
+        if @switchbacks && winner.equal?(NEEDS_CLOCK)
           attempts -= 1
           now = now_millis
           next
@@ -1563,8 +1561,7 @@ class Context
       while i < candidates.length
         # Resolved from the state current under the assignment lock, so a read
         # that a refresh overtook can't reinstall an old assignment.
-        assignment = assignment(candidates[i].data.name, now, true)
-        return NEEDS_CLOCK if assignment.nil?
+        assignment = assignment(candidates[i].data.name, now, true) || (return NEEDS_CLOCK)
         # As in java-sdk, visited candidates' holdouts precede the winner's exposure.
         if expose && !assignment.holdout_assignments.nil? &&
            (!assignment.exposed || assignment.overridden) && holdouts_pending?(assignment)
