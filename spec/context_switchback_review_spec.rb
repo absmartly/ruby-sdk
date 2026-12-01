@@ -796,6 +796,13 @@ module ContextSwitchbackReviewSpec
           expect(context.peek_treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2)), name.inspect
         end
       end
+      # A name that can't be converted to UTF-8 at all (a UTF-16 lone surrogate) is ignored too.
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute("\xD8\x00".dup.force_encoding("UTF-16BE"), "Faro")
+      context.set_attribute("city", "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.peek_treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
     end
 
     # The request carries the cluster value its check saw, even if the caller changes the set
