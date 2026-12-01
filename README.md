@@ -11,7 +11,7 @@ The ABsmartly Ruby SDK is compatible with Ruby versions 2.7 and later. For the b
 Install the gem and add to the application's Gemfile by executing:
 
 ```bash
-bundle add absmartly-sdk --version "~> 1.4"
+bundle add absmartly-sdk --version "~> 1.5"
 ```
 
 If bundler is not being used to manage dependencies, install the gem by executing:
