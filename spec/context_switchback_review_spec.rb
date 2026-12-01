@@ -784,11 +784,18 @@ module ContextSwitchbackReviewSpec
     # An attribute name with invalid bytes has no JSON text: it never matches a cluster path and
     # never fails a switchback read.
     it "ignores a cluster attribute name with invalid bytes" do
-      context = create_context([switchback], attributes: {})
-      clock.now = ANCHOR + 10
-      context.set_attribute("ci\xFFty".dup.force_encoding("UTF-8"), "Faro")
-      context.set_attribute("city", "Lisboa")
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      # Leading, middle and trailing invalid bytes, in UTF-8 and binary names: each version of Ruby's
+      # strip raises on at least one of these.
+      ["\xFFcity", "ci\xFFty", "city\xFF"].each do |raw|
+        [raw.dup.force_encoding("UTF-8"), raw.b].each do |name|
+          context = create_context([switchback], attributes: {})
+          clock.now = ANCHOR + 10
+          context.set_attribute(name, "Faro")
+          context.set_attribute("city", "Lisboa")
+          expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2)), name.inspect
+          expect(context.peek_treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2)), name.inspect
+        end
+      end
     end
 
     # The request carries the cluster value its check saw, even if the caller changes the set

@@ -2124,9 +2124,10 @@ class Context
         end
       end
       text.strip
-    rescue EncodingError
-      # Invalid bytes have no JSON text (strip raises on them), so the name
-      # matches no path rather than failing the read.
+    rescue EncodingError, ArgumentError
+      # Invalid bytes have no JSON text (strip raises EncodingError on them,
+      # or ArgumentError when one leads), so the name matches no path rather
+      # than failing the read.
       nil
     end
 
