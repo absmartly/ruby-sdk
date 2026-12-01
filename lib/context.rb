@@ -53,11 +53,13 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
+  # No publisher response pending classification (see publish_with_switchbacks).
+  NO_RESPONSE = Object.new.freeze
   # The clock guard's interrupt mask, frozen so it is not allocated per read.
   DEFER_INTERRUPTS = { Object => :never }.freeze
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
-                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK,
+                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
                    :DEFER_INTERRUPTS
 
   attr_reader :pending_count
@@ -888,38 +890,47 @@ class Context
         events << publish_event(published_at, served_units, copy_attributes(served), [exposure], [])
         members << [exposure]
       end
-      unless unattributable.nil?
-        # Dequeued by identity (masked) before the drop is logged, so an
-        # interrupt in that callback can't leave it queued to be logged again.
-        Thread.handle_interrupt(Object => :never) { remove_delivered(sent, [unattributable]) }
-        unattributable.each do |exposure|
-          log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
-        end
+      # Each dropped exposure is dequeued by identity (masked) just before its
+      # own drop is logged: an interrupt in that callback can't leave it
+      # queued to be logged again, and the drops not yet logged stay queued
+      # for the next publish to report.
+      unattributable&.each do |exposure|
+        Thread.handle_interrupt(Object => :never) { remove_delivered(sent, [[exposure]]) }
+        log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
       end
       # Nothing else to send; the dropped exposures are already dequeued.
       return [nil, nil, true] if events.empty?
 
       done = []
       complete = false
+      # The response of request `current` while it is not yet recorded in
+      # done. It is assigned in the same statement as the call, so an
+      # interrupt (or an error) between the publisher's return and the
+      # bookkeeping still leaves it for the ensure to classify; the network
+      # call itself keeps the caller's interrupt mask.
+      unrecorded = NO_RESPONSE
+      current = nil
       begin
         events.each_with_index do |event, i|
+          current = i
           begin
-            response = @event_handler.publish(self, event)
+            unrecorded = response = @event_handler.publish(self, event)
           rescue StandardError => e
             log_error(e)
             raise
           end
           if events.length == 1
-            complete = true
             # Accepted (or, for close, rejected and dropped): dequeued by
             # identity (masked) before flush runs the logger, so a cancellation
             # in that callback can't resend it and flush shifts no prefix that
             # an event queued during the request now occupies.
-            if !publish_failed?(response) || drop_rejected
-              Thread.handle_interrupt(Object => :never) { remove_delivered(sent, members) }
-              return [event, response, true]
+            handled = !publish_failed?(response) || drop_rejected
+            Thread.handle_interrupt(Object => :never) do
+              remove_delivered(sent, members) if handled
+              unrecorded = NO_RESPONSE
+              complete = true
             end
-            return [event, response, false]
+            return [event, response, handled]
           end
 
           failed = publish_failed?(response)
@@ -928,6 +939,7 @@ class Context
           # Recorded before the logger runs, so a cancellation in a callback
           # can't resend an accepted (or, for close, dropped) request.
           done << members[i]
+          unrecorded = NO_RESPONSE
           if failed
             log_publish_failure(response)
           else
@@ -944,10 +956,17 @@ class Context
       ensure
         # A failure, an error or a cancellation (Timeout, Thread#kill) that
         # stops the call keeps the requests already accepted (or, for close,
-        # dropped) out of the queue; the interrupted and unattempted ones stay
-        # queued. A completed call is dequeued whole by the caller.
-        unless complete || done.empty?
-          Thread.handle_interrupt(Object => :never) { remove_delivered(sent, done) }
+        # dropped) out of the queue, including one whose response arrived
+        # but was not yet recorded; the interrupted, rejected (outside close)
+        # and unattempted ones stay queued. A completed call is dequeued
+        # already.
+        unless complete
+          Thread.handle_interrupt(Object => :never) do
+            if !unrecorded.equal?(NO_RESPONSE) && (drop_rejected || !publish_failed?(unrecorded))
+              done << members[current]
+            end
+            remove_delivered(sent, done) unless done.empty?
+          end
         end
       end
     end

@@ -1127,6 +1127,82 @@ module ContextSwitchbackReviewSpec
       expect(context.instance_variable_get(:@switchback_reader)).to be_nil
     end
 
+    # With two exposures dropped, an interrupt in the first drop's callback leaves the second queued,
+    # so the next publish still reports it (each drop is logged exactly once).
+    it "reports every dropped exposure once when a drop callback is interrupted" do
+      undupable = Class.new(Hash) do
+        def dup
+          raise "no dup"
+        end
+      end
+      geos = [undupable.new, undupable.new]
+      geos.each { |geo| geo.store("city", +"Lisboa") }
+      stop = Class.new(Exception) # rubocop:disable Lint/InheritException
+      drops = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, data|
+        next unless type == ContextEventLogger::EVENT_TYPE::ERROR && data.to_s.include?("dropped")
+
+        drops << data
+        raise stop if drops.length == 1
+      end
+      experiments = [switchback(1, "exp_a", path: nil, switchbackClusters: { UNIT_TYPE => "geo_a/city" }),
+                     switchback(2, "exp_b", path: nil, switchbackClusters: { UNIT_TYPE => "geo_b/city" })]
+      context = build_context(data_of(experiments), units: { UNIT_TYPE => UID }, provider: provider,
+                                                    publisher: SwitchbackSpecSupport::Publisher.new, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo_a", geos[0])
+      context.set_attribute("geo_b", geos[1])
+      context.treatment("exp_a")
+      context.treatment("exp_b")
+      geos.each { |geo| geo["city"].replace("Faro") }
+      expect { context.publish }.to raise_error(stop)
+      context.publish
+      expect(drops.length).to eq(2)
+      expect(drops.uniq.length).to eq(2)
+      expect(context.pending_count).to eq(0)
+    end
+
+    # An interrupt that lands after the publisher accepted a request, before the SDK recorded it,
+    # still keeps that request out of the queue; a rejected one stays retryable.
+    [true, false].each do |split|
+      it "keeps an accepted #{split ? 'split' : 'lone'} request dequeued when an interrupt lands after the publisher returns" do
+        sent = []
+        stop = Class.new(StandardError)
+        me = Thread.current
+        publisher = Object.new
+        publisher.define_singleton_method(:publish) do |_c, e|
+          sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
+          OpenStruct.new(success?: true)
+        end
+        context = if split
+          split_publish_context(publisher)
+        else
+          create_context([switchback], publisher: publisher).tap do |c|
+            clock.now = ANCHOR + 10
+            c.treatment("exp_sb")
+            c.track("goal")
+          end
+        end
+        # Delivered once the SDK holds the publisher's response, before it records the request: the
+        # first check of the response is where an asynchronous interrupt can land.
+        raised = false
+        allow(context).to receive(:publish_failed?).and_wrap_original do |original, *args|
+          unless raised
+            raised = true
+            me.raise(stop.new)
+          end
+          original.call(*args)
+        end
+        expect { context.publish }.to raise_error(stop)
+        context.publish
+        # Every event was accepted exactly once.
+        expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+        expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do
