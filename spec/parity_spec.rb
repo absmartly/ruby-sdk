@@ -78,6 +78,11 @@ RSpec.describe "JavaScript SDK parity" do
         y.setbyte(5, (y.getbyte(5) + 1) % 256)
         expect(Hashing.hash_unit(x)).not_to eq(Hashing.hash_unit(y)), x.unpack1("H*")
       end
+      # The same for raw bytes tagged US-ASCII.
+      x = "\xFF\xFE\x01".dup.force_encoding("US-ASCII")
+      y = "\xFE\xFF\x01".dup.force_encoding("US-ASCII")
+      expect(Hashing.hash_unit(x)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(x.b)))
+      expect(Hashing.hash_unit(x)).not_to eq(Hashing.hash_unit(y))
       # A lone surrogate written as bytes is still text, as JavaScript encodes it.
       expect(Hashing.hash_unit("ab\xED\xA0\xBDcd".b)).to eq(lone_surrogate_hash)
     end

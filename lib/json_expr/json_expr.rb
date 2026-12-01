@@ -33,8 +33,8 @@ class JsonExpr
       "null": NilOperator.new,
       "not": NotOperator.new,
       "in": in_operator,
-      # The same operator under the name the other SDKs and the app use:
-      # [haystack, needle], identical to "in" in every case.
+      # The same operator under the name the Elixir, C++, Rust and Scala SDKs
+      # use: [haystack, needle], identical to "in" in every case.
       "contains": in_operator,
       "match": MatchOperator.new,
       "eq": EqualsOperator.new,
