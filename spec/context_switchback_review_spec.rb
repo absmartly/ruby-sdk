@@ -270,6 +270,111 @@ module ContextSwitchbackReviewSpec
       expect(publisher.events.flat_map { |e| e.exposures || [] }.map(&:name)).to include("exp_sb")
     end
 
+    # The same across threads: one thread's publish and another thread's publishing matcher (inside
+    # a read, holding the assignment lock) both finish, as in 1.4.0, with a switchback queued.
+    it "does not deadlock a publish against another thread's publishing matcher" do
+      inside = Queue.new
+      go = Queue.new
+      matcher = Class.new(AudienceMatcher) do
+        attr_accessor :context, :inside, :go
+
+        def evaluate(audience, attributes)
+          unless context.nil?
+            inside << true
+            go.pop
+            context.publish
+          end
+          super
+        end
+      end.new(DefaultAudienceDeserializer.new)
+      matcher.inside = inside
+      matcher.go = go
+      unit = unit_experiment(2, "exp_unit").merge(audience: '{"filter":[{"value":true}]}')
+      publisher = SwitchbackSpecSupport::Publisher.new
+      context = build_context(data_of([switchback, unit]), units: { UNIT_TYPE => UID },
+                                                           attributes: { "city" => "Lisboa" },
+                                                           audience_matcher: matcher, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro") # forces a split publish, so the planner checks the batch
+      context.track("goal")
+      matcher.context = context
+      reader = Thread.new { context.treatment("exp_unit") }
+      inside.pop
+      flusher = Thread.new { context.publish }
+      # Let the flusher reach the publish lock before the matcher publishes.
+      sleep 0.2
+      go << true
+      expect(reader.join(5)).not_to be_nil, "reader thread deadlocked"
+      expect(flusher.join(5)).not_to be_nil, "publishing thread deadlocked"
+      # Everything queued before the reads was published; the unit read's own exposure is queued
+      # after its matcher published, as in 1.4.0.
+      expect(publisher.events.flat_map { |e| (e.goals || []).map(&:name) }).to eq(["goal"])
+      expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_sb"])
+      expect(context.pending_count).to eq(1)
+    ensure
+      [reader, flusher].compact.each { |t| t.kill if t.alive? }
+    end
+
+    # A Timeout that lands in the logger callback after a request was accepted keeps that request
+    # out of the queue too.
+    it "does not resend an accepted request after a timeout in the logger callback" do
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_context, event|
+        sent << event.goals&.map(&:name)
+        OpenStruct.new(success?: true)
+      end
+      slept = false
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        if type == ContextEventLogger::EVENT_TYPE::PUBLISH && !slept
+          slept = true
+          sleep 5
+        end
+      end
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, provider: provider,
+                                                     publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      expect { Timeout.timeout(0.5) { context.publish } }.to raise_error(Timeout::Error)
+      context.publish
+      expect(sent.compact.flatten).to eq(["goal"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    # The guard is per context: a clock of one context that reads another context's switchback gets
+    # that context's scheduled variant and exposure, not control.
+    it "lets one context's clock read another context's switchback" do
+      other = create_context([switchback])
+      clock.now = ANCHOR + 10
+      expected = other.peek_treatment("exp_sb")
+      seen = []
+      armed = false
+      reader = Object.new
+      reader.define_singleton_method(:call) do
+        if armed
+          armed = false
+          seen << other.treatment("exp_sb")
+        end
+        ANCHOR + 10
+      end
+      config = ContextConfig.create
+      config.set_units(UNIT_TYPE => UID)
+      config.set_attributes("city" => "Lisboa")
+      first = Context.create(reader, config, ready(data_of([switchback(2, "exp_mine")])), nil,
+                             SwitchbackSpecSupport::Publisher.new, nil, DefaultVariableParser.new,
+                             AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      # Armed only for first's switchback read, so other's read runs inside first's clock reading.
+      armed = true
+      first.treatment("exp_mine")
+      expect(seen).to eq([expected])
+      expect(other.pending_count).to eq(1)
+    end
+
     # The request carries the cluster value its check saw, even if the caller changes the set
     # String in place before dispatch.
     it "publishes the cluster value the batch check saw" do

@@ -53,13 +53,9 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
-  # Fiber-local: the contexts whose clock this thread is reading for a
-  # switchback read.
-  SWITCHBACK_READING = :__absmartly_switchback_reading
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
-                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK,
-                   :SWITCHBACK_READING
+                   :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK
 
   attr_reader :pending_count
 
@@ -896,14 +892,17 @@ class Context
             return [event, response]
           end
 
-          if publish_failed?(response)
-            return [event, response] unless drop_rejected
+          failed = publish_failed?(response)
+          return [event, response] if failed && !drop_rejected
 
+          # Recorded before the logger runs, so a cancellation in a callback
+          # can't resend an accepted (or, for close, dropped) request.
+          done << members[i]
+          if failed
             log_publish_failure(response)
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
           end
-          done << members[i]
         end
         complete = true
         [nil, response]
@@ -953,17 +952,18 @@ class Context
     def separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_units = units.transform_keys(&:to_s)
       separate = nil
-      # Not taken again when the caller already holds it: a custom audience
-      # matcher may publish from inside a read, as in 1.4.0.
-      with_assignment_lock_if(!@assignment_mutex.owned?) do
-        exposures.each do |exposure|
-          assignment = switchback_exposures[exposure]
-          next if assignment.nil? || assignment.serving.status != Absmartly::Switchback::Serving::ELIGIBLE
-          next if served_at?(assignment, exposure.exposed_at, batch_units, attributes)
+      # No assignment lock: this reads only what a slot fixed before it was
+      # cached (its serving, entry, units and attributes) and the batch's own
+      # snapshot. Taking it under the publish lock would invert the order a
+      # read takes them in, so a custom audience matcher that publishes from
+      # inside a read (as in 1.4.0) could deadlock with another publish.
+      exposures.each do |exposure|
+        assignment = switchback_exposures[exposure]
+        next if assignment.nil? || assignment.serving.status != Absmartly::Switchback::Serving::ELIGIBLE
+        next if served_at?(assignment, exposure.exposed_at, batch_units, attributes)
 
-          payload = served_payload(assignment, exposure.exposed_at)
-          (separate ||= {}.compare_by_identity)[exposure] = payload unless payload.nil?
-        end
+        payload = served_payload(assignment, exposure.exposed_at)
+        (separate ||= {}.compare_by_identity)[exposure] = payload unless payload.nil?
       end
       separate
     end
@@ -1377,15 +1377,27 @@ class Context
     # when this thread is already reading this context's clock for one (the
     # clock called back into a switchback read), so the read does not recurse.
     def switchback_reading
-      readers = (Thread.current[SWITCHBACK_READING] ||= {}.compare_by_identity)
-      return nil if readers.key?(self)
+      fiber = Fiber.current
+      # Per context and per fiber: another context's clock read, or another
+      # thread's, is not a re-entry. The first reader is held in an ivar and
+      # only concurrent ones go to the Hash, so a read allocates nothing.
+      reader = @switchback_reader
+      return nil if fiber.equal?(reader) || (!reader.nil? && @switchback_readers.key?(fiber))
 
-      readers[self] = true
-      begin
-        now_millis
-      ensure
-        readers.delete(self)
-        Thread.current[SWITCHBACK_READING] = nil if readers.empty?
+      if reader.nil?
+        @switchback_reader = fiber
+        begin
+          now_millis
+        ensure
+          @switchback_reader = nil
+        end
+      else
+        @switchback_readers[fiber] = true
+        begin
+          now_millis
+        ensure
+          @switchback_readers.delete(fiber)
+        end
       end
     end
 
@@ -2287,6 +2299,8 @@ class Context
       @exposing = {}.compare_by_identity
       @exposure_condvar = ConditionVariable.new
       @switchbacks = nil
+      @switchback_reader = nil
+      @switchback_readers = {}.compare_by_identity
       @assignments = {}
       @clock = clock.is_a?(String) ? Time.iso8601(clock) : clock
       @fixed_millis = nil

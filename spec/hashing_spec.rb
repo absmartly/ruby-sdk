@@ -73,6 +73,12 @@ RSpec.describe Hashing do
   end
 
   describe ".base64_url_no_padding" do
+    # Binary bytes that are not UTF-8 text keep their raw-byte hash even when a surrogate inside
+    # them would make the rest valid if it were deleted (MD5 of the raw bytes, computed outside Ruby).
+    it "hashes binary bytes with an embedded surrogate from their own bytes" do
+      expect(Hashing.hash_unit("\xC3\xED\xA0\xBD\xA9".b)).to eq("Xi3eigzcd_LCp-kbljzzRw")
+    end
+
     it "encodes url-safe without padding" do
       expect(Hashing.base64_url_no_padding("")).to eq("")
       expect(Hashing.base64_url_no_padding("\xfb\xff".b)).to eq("-_8")
