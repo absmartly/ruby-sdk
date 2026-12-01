@@ -287,7 +287,12 @@ module SwitchbackInternalsSpec
       expect(Serving.allowed?([true], "true")).to be(true)
       expect(Serving.allowed?([false], "false")).to be(true)
       expect(Serving.allowed?([false], "true")).to be(false)
-      expect(Serving.allowed?([1.5], "1.5")).to be(true)
+      # Switchbacks do not support floats: a Float entry never matches, integral or not.
+      expect(Serving.allowed?([1.5], "1.5")).to be(false)
+      expect(Serving.allowed?([2.5], "2.5")).to be(false)
+      expect(Serving.allowed?([3.0], "3")).to be(false)
+      expect(Serving.allowed?([3.0], "3.0")).to be(false)
+      expect(Serving.allowed?([17], "17")).to be(true)
       expect(Serving.allowed?([nil, { "a" => "a" }, ["a"], Float::NAN], "a")).to be(false)
       expect(Serving.allowed?([{ "a" => "a" }], '{"a"=>"a"}')).to be(false)
       expect(Serving.allowed?([["a"]], '["a"]')).to be(false)

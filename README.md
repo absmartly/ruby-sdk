@@ -346,7 +346,7 @@ context.treatment("delivery_fee_test")        # the variant of cluster "lisbon" 
 ```
 
 - The experiment names, in order, the unit types it is linked to and the attribute path holding each one's cluster value. The first linked unit, in that order, whose attribute has a value serves the experiment; its exposure is sent under that unit.
-- A cluster value is a non-empty string, used as is, or an Integer, keyed by its decimal text. A Float (even `3.0`), `true`/`false`, a Hash, an Array, `""` and `nil` give no value.
+- A cluster value is a non-empty string, used as is, or an Integer, keyed by its decimal text. A Float (even `3.0`), `true`/`false`, a Hash, an Array, `""` and `nil` give no value. Switchbacks do not support floats on the experiment side either: a Float entry in the allowed cluster values (`2.5`, `3.0`) matches no cluster.
 - With no value, linked units that disagree, or a value the experiment does not allow, the unit gets control (variant 0) and no exposure is sent. Without a unit of a linked type, the experiment does not apply.
 - Before the experiment's start the unit gets control and no exposure is sent; an assignment rule, a strict audience mismatch and full-on still apply.
 - A period keeps a copy of the cluster attribute values it read, so changing a value you passed to `set_attribute` in place (a String's text, a Hash or Array entry) does not change the cluster served. Changing a key of an identity-compared Hash (`compare_by_identity`) in place is not supported. Set a new value with `set_attribute` instead.

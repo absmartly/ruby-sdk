@@ -206,6 +206,33 @@ module ContextSwitchbackClusterSpec
       expect(missing.pending_count).to eq(0)
     end
 
+    # Switchbacks do not support floats (owner rule): a decoded Float allow-list entry admits no
+    # cluster, integral or not, while an Integer entry admits its decimal text.
+    it "admits no cluster through a Float allow-list entry" do
+      [[[2.5], "2.5"], [[3.0], "3"], [[3.0], "3.0"], [[3.0], 3]].each do |allowed, value|
+        clock.now = ANCHOR
+        context = create_context(attribute_switchback("city", switchbackClusterValues: allowed))
+        context.set_attribute("city", value)
+        clock.now = ANCHOR + 10
+        expect(context.treatment("exp_sb")).to eq(0), [allowed, value].inspect
+        # An ineligible cluster is control with no exposure.
+        expect(context.pending_count).to eq(0), [allowed, value].inspect
+      end
+
+      [[[17], "17"], [[17], 17]].each do |allowed, value|
+        clock.now = ANCHOR
+        context = create_context(attribute_switchback("city", switchbackClusterValues: allowed))
+        context.set_attribute("city", value)
+        clock.now = ANCHOR + 10
+        expect(context.treatment("exp_sb")).to eq(expected("17", 0)), [allowed, value].inspect
+        expect(published_exposures(context).map(&:eligible)).to eq([true]), [allowed, value].inspect
+        # Period 1 draws a variant other than control for "17".
+        clock.now = ANCHOR + HOUR
+        expect(context.treatment("exp_sb")).to eq(expected("17", 1)), [allowed, value].inspect
+        expect(expected("17", 1)).not_to eq(0)
+      end
+    end
+
     # The Collector reads the published JSON text, so a UTF-16 string keys like its UTF-8 twin, for
     # the draw and the allow-list.
     it "keys a string by its published UTF-8 text" do

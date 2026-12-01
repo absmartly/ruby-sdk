@@ -291,9 +291,10 @@ module Absmartly
       end
 
       # nil or [] admits every value, as in the Collector. Any other non-Array
-      # admits none. A scalar entry matches its JSON text, as Jackson coerces
-      # it into the Java SDK's String[] (17 as "17", true as "true", 1.5 as
-      # "1.5"); an object or array entry matches nothing.
+      # admits none. A String entry matches as is, an Integer or boolean entry
+      # its JSON text (17 as "17", true as "true"). Switchbacks do not support
+      # floats (owner rule), so a Float entry (2.5, 3.0) never matches; nor
+      # does an object or array entry.
       def self.allowed?(allowed_values, key)
         return true if allowed_values.nil? || (allowed_values.is_a?(Array) && allowed_values.empty?)
         return false unless allowed_values.is_a?(Array)
@@ -305,7 +306,6 @@ module Absmartly
         case allowed
         when String then allowed
         when Integer, true, false then allowed.to_s
-        when Float then allowed.finite? ? allowed.to_s : nil
         end
       end
 
