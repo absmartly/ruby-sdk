@@ -45,6 +45,49 @@ module ContextSwitchbackReviewSpec
       context.refresh
     end
 
+    it "retries epoch eviction after cancellation during the first slot removal" do
+      experiment = switchback(fullOnVariant: 1)
+      context = create_context([experiment], attributes: { "city" => "Faro" })
+      expect(context.peek_treatment("exp_sb")).to eq(1)
+      refresh_to(context, [experiment.merge(switchbackClusterValues: ["Lisboa"])])
+
+      source, start = Context.instance_method(:drop_switchback_epoch).source_location
+      lines = File.readlines(source)
+      line = (start...lines.length).find { |n| lines[n].include?("epoch.periods.each") } + 1
+      cancelled = Class.new(StandardError)
+      trace = TracePoint.new(:line) do |point|
+        next unless point.path == source && point.lineno == line
+
+        trace.disable
+        Thread.current.raise(cancelled)
+      end
+      trace.enable { expect { context.treatment("exp_sb") }.to raise_error(cancelled) }
+      expect(context.treatment("exp_sb")).to eq(0)
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "rechecks the wire name of the superseded row before reusing it for another experiment" do
+      wire_name = Class.new(String) do
+        attr_accessor :published_name
+
+        def to_json(*args)
+          published_name.to_json(*args)
+        end
+      end
+      old_name = wire_name.new("city")
+      old_name.published_name = "city"
+      context = create_context([switchback, switchback(2, "exp_region", "region", fullOnVariant: 1)], attributes: {})
+      context.set_attribute(old_name, "Lisboa")
+      clock.now += 1
+      context.set_attribute("city", "Faro")
+      context.peek_treatment("exp_sb")
+
+      old_name.published_name = "region"
+      clock.now += HOUR
+      expect(context.treatment("exp_region")).to eq(1)
+      expect(context.pending_count).to eq(1)
+    end
+
     # An exposure the batch would credit to another cluster goes in a request of its own, after the
     # goal's request.
     def split_publish_context(publisher)
@@ -1637,6 +1680,36 @@ module ContextSwitchbackReviewSpec
       context.publish
     end
 
+    it "keeps a checked split exposure independent of an earlier goal callback's custom JSON state" do
+      wire_string = Class.new(String) do
+        attr_accessor :wire
+
+        def to_json(*args)
+          wire.to_json(*args)
+        end
+      end
+      bodies = []
+      city = wire_string.new("Lisboa")
+      city.wire = +"Lisboa"
+      publisher = json_publisher(bodies)
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        event.attributes.find { |a| a.name == "other" }.value.wire.replace("Porto") if event.goals
+        result
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", city)
+      context.set_attribute("other", city)
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      context.publish
+      expect(bodies.length).to eq(2)
+      expect(bodies.first["goals"].length).to eq(1)
+      expect(credited_clusters(bodies)).to eq(["Lisboa"])
+    end
+
     it "copies the earlier exposure's cluster value in a batch of two periods" do
       bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
@@ -1856,6 +1929,82 @@ module ContextSwitchbackReviewSpec
       context.set_attribute("\0city", "Lisboa")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
       expect(context.pending_count).to eq(1)
+    end
+
+    %i[ordinary switchback split].each do |path|
+      %i[publish close finalize].each do |operation|
+        it "reuses the classified exception for #{operation} (#{path})" do
+          error = IOError.new("collector rejected")
+          checks = 0
+          response = Object.new
+          response.define_singleton_method(:exception) do
+            checks += 1
+            raise "exception inspected twice" if checks > 1
+
+            error
+          end
+          logs = []
+          logger = Object.new
+          logger.define_singleton_method(:handle_event) { |type, data| logs << [type, data] }
+          sent = []
+          responses = path == :split ? [OpenStruct.new(success?: true), response] : [response]
+          publisher = recording_publisher(sent, responses)
+          context = case path
+                    when :ordinary
+                      create_context([unit_experiment(2, "exp_unit")], publisher: publisher).tap do |c|
+                        c.track("goal")
+                      end
+                    when :split then split_publish_context(publisher)
+                    else lone_publish_context(publisher)
+          end
+          context.instance_variable_set(:@event_logger, logger)
+          queued = path == :switchback ? 2 : 1
+          if operation == :finalize
+            expect { context.finalize }.to raise_error { |e| expect(e).to equal(error) }
+            expect(context.closed?).to be(false)
+            expect(context.pending_count).to eq(queued)
+          else
+            result = context.public_send(operation)
+            expect(result).to equal(response) if operation == :publish
+            expect(context.closed?).to eq(operation == :close)
+            expect(context.pending_count).to eq(operation == :close ? 0 : queued)
+          end
+          expect(checks).to eq(1)
+          expect(logs).to include([ContextEventLogger::EVENT_TYPE::ERROR, "collector rejected"])
+        end
+      end
+    end
+
+    %i[ordinary switchback split].each do |path|
+      it "reuses the status failure for finalize (#{path})" do
+        checks = Hash.new(0)
+        response = Object.new
+        response.define_singleton_method(:exception) { checks[:exception] += 1; nil }
+        response.define_singleton_method(:success?) { checks[:success] += 1; false }
+        response.define_singleton_method(:status) do
+          checks[:status] += 1
+          raise "status inspected twice" if checks[:status] > 1
+
+          503
+        end
+        logs = []
+        logger = Object.new
+        logger.define_singleton_method(:handle_event) { |type, data| logs << [type, data] }
+        responses = path == :split ? [OpenStruct.new(success?: true), response] : [response]
+        publisher = recording_publisher([], responses)
+        context = case path
+                  when :ordinary
+                    create_context([unit_experiment(2, "exp_unit")], publisher: publisher).tap { |c| c.track("goal") }
+                  when :split then split_publish_context(publisher)
+                  else lone_publish_context(publisher)
+        end
+        context.instance_variable_set(:@event_logger, logger)
+        expect { context.finalize }.to raise_error(StandardError, "Publish failed (status=503)")
+        expect(logs).to include([ContextEventLogger::EVENT_TYPE::ERROR, "Publish failed (status=503)"])
+        expect(checks).to eq(exception: 1, success: 1, status: 1)
+        expect(context.closed?).to be(false)
+        expect(context.pending_count).to eq(path == :switchback ? 2 : 1)
+      end
     end
 
     # A response predicate is application code, not part of the masked queue commit.

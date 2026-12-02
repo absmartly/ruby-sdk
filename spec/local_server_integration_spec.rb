@@ -134,6 +134,7 @@ RSpec.describe "Local server integration (real HTTP)" do
     goal_body = puts_.find { |b| b["goals"] }
     exposure_body = puts_.find { |b| b["exposures"] }
     expect(goal_body["exposures"]).to be_nil
+    expect(goal_body["goals"].first["achievedAt"]).to eq(fixed)
     expect(exposure_body["goals"]).to be_nil
     expect(exposure_body["exposures"].map { |e| e["name"] }).to eq(["exp_sb"])
     cities = ->(body) { body["attributes"].select { |a| a["name"] == "city" }.map { |a| a["value"] } }

@@ -636,9 +636,9 @@ class Context
         SEAL_FLUSH_PASSES.times do |pass|
           # close drops a batch the collector rejected, as in v1.3.0, but only
           # that batch; anything queued meanwhile is still sent or kept.
-          result, failed = flush(sealing: true, drop_rejected: close)
+          _result, failed, failure = flush(sealing: true, drop_rejected: close)
           last_pass = pass == SEAL_FLUSH_PASSES - 1
-          raise_publish_failure(result) if !close && failed
+          raise_publish_failure(failure) if !close && failed
 
           sealed = @queue_mutex.synchronize do
             next :done if @closed
@@ -673,8 +673,7 @@ class Context
 
     # sealing: this flush is a seal's own pass, so it neither starts another
     # seal nor claims a deferred one. Any other publish (on any thread) may.
-    # A seal's pass returns [response, rejected] for a delivered batch, the
-    # verdict already applied to the queue, so the response is not asked again.
+    # A seal receives the raw response, its verdict and the captured failure.
     def flush(sealing: false, drop_rejected: false)
       dropped, failure = @failed ? @ready_mutex.synchronize { drop_if_failed(sealing) } : [false, nil]
       return failure if dropped
@@ -735,8 +734,8 @@ class Context
               raise
             end
           else
-            event, response = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
-                                                       drop_rejected)
+            event, response, failure = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
+                                                                drop_rejected)
           end
 
           if event.nil?
@@ -746,12 +745,13 @@ class Context
             sealing ? [response, false] : response
           elsif !switchback_exposures.nil?
             # Rejected, already classified (once) by the helper; its events stay queued.
-            log_publish_failure(response)
-            sealing ? [response, true] : response
-          elsif publish_failed?(response)
-            log_publish_failure(response)
+            log_error(failure)
+            sealing ? [response, true, failure] : response
+          elsif (failed = publish_failed?(response))
+            failure = publish_failure(response, failed)
+            log_error(failure)
             remove_published(sent) if drop_rejected
-            sealing ? [response, true] : response
+            sealing ? [response, true, failure] : response
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
             remove_published(sent)
@@ -868,7 +868,7 @@ class Context
     # attributes its period read. Requests go in order and stop at the first
     # failure (close, with drop_rejected, drops the rejected request's events
     # and sends the rest). Each request is logged, and its events removed by
-    # identity, as it is handled. Returns [event, response]: the event is nil
+    # identity, as it is handled. Returns [event, response, failure]: the event is nil
     # unless a rejected request stopped the call. An exposure whose served
     # cluster can't be rebuilt is dropped and logged, never sent with another
     # cluster.
@@ -880,7 +880,10 @@ class Context
       # cluster-source values are copied, so the request carries the values
       # that were checked even if the caller changes them in place.
       units = @units.dup
-      attributes = publish_attributes(@attributes)
+      roots = exposures.flat_map do |exposure|
+        switchback_exposures[exposure]&.switchback_entry&.switchback&.source_roots&.to_a || []
+      end.to_set
+      attributes = publish_attributes(@attributes, roots)
       separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       events = []
@@ -930,7 +933,9 @@ class Context
           # Predicates run under the caller's mask. Once inspection starts, a
           # raise leaves this request unclassified, not checked a second time.
           inspecting = true
-          failed = publish_failed?(response)
+          verdict = publish_failed?(response)
+          failure = publish_failure(response, verdict) if verdict
+          failed = verdict
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
             remove_delivered(sent, members[i]) if !failed || drop_rejected
             recorded = true
@@ -940,7 +945,9 @@ class Context
           # never under the queue mask. A known verdict is applied even when
           # cancellation lands between inspection and the queue transition.
           unless response.equal?(NO_RESPONSE) || inspecting
-            failed = publish_failed?(response)
+            verdict = publish_failed?(response)
+            publish_failure(response, verdict) if verdict
+            failed = verdict
           end
           unless recorded || failed.equal?(NO_RESPONSE)
             Thread.handle_interrupt(DEFER_INTERRUPTS) do
@@ -948,10 +955,10 @@ class Context
             end
           end
         end
-        return [event, response] if failed && !drop_rejected
+        return [event, response, failure] if failed && !drop_rejected
 
         if failed
-          log_publish_failure(response)
+          log_error(failure)
         else
           log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
         end
@@ -961,10 +968,40 @@ class Context
 
     # Publisher-owned snapshots do not share attribute rows or copyable values
     # with the context. Copy before checking attribution, not after dispatch.
-    def publish_attributes(attributes)
+    # Materialize custom JSON at the same nesting depth the request serializer
+    # uses, before checking attribution and before any publisher callback.
+    def publish_attributes(attributes, roots = nil)
       attributes.map do |attribute|
-        Attribute.new(copy_attribute_name(attribute.name), copy_attribute_value(attribute.value), attribute.set_at)
+        name = copy_attribute_name(attribute.name)
+        value = copy_attribute_value(attribute.value)
+        if roots
+          name = materialize_wire_field(name, :name) if name.is_a?(String) && custom_wire_value?(name)
+          value = materialize_wire_field(value, :value) if roots.include?(cluster_name(name)) && custom_wire_value?(value)
+        end
+        Attribute.new(name, value, attribute.set_at)
       end
+    end
+
+    def custom_wire_value?(value, seen = {}.compare_by_identity)
+      return false if seen.key?(value)
+      seen[value] = true
+      case value
+      when String then value.method(:to_json).owner != String.instance_method(:to_json).owner
+      when Array
+        value.method(:to_json).owner != Array.instance_method(:to_json).owner ||
+          value.any? { |item| custom_wire_value?(item, seen) }
+      when Hash
+        value.method(:to_json).owner != Hash.instance_method(:to_json).owner ||
+          value.any? { |key, item| custom_wire_value?(key, seen) || custom_wire_value?(item, seen) }
+      when NilClass, TrueClass, FalseClass, Numeric, Symbol then false
+      else true
+      end
+    end
+
+    def materialize_wire_field(value, field)
+      Absmartly::Switchback.attribute_json(value, field)
+    rescue StandardError
+      value
     end
 
     # Preserve history for fallback publishes without deep-copying values that
@@ -981,7 +1018,9 @@ class Context
         # in place) gets a copy again.
         reused, superseder, superseder_root = kept[attribute]
         if !reused.nil? && since >= superseder.set_at && same_name?(reused.name, attribute.name) &&
-           superseder_root == cluster_name(superseder.name)
+           superseder_root == cluster_name(superseder.name) &&
+           (attribute.name.instance_of?(String) || attribute.name.is_a?(Symbol) ||
+            superseder_root == cluster_name(attribute.name))
           next reused
         end
 
@@ -1039,14 +1078,12 @@ class Context
       copy.equal?(name) || (copy.is_a?(String) && SAME_TEXT.bind_call(copy, name))
     end
 
-    def log_publish_failure(response)
-      if response.is_a?(Exception)
-        log_error(response)
-      elsif response.respond_to?(:exception) && response.exception
-        log_error(response.exception)
-      else
-        log_error(StandardError.new("Publish failed (status=#{response.respond_to?(:status) ? response.status : 'unknown'})"))
-      end
+    def publish_failure(response, verdict)
+      return response if response.is_a?(Exception)
+      return verdict.first if verdict.is_a?(Array)
+
+      status = response.respond_to?(:status) ? response.status : "unknown"
+      StandardError.new("Publish failed (status=#{status})")
     end
 
     # exposure => [units, attributes] for each switchback exposure that the
@@ -1080,7 +1117,7 @@ class Context
     # exposedAt instead.
     def served_payload(assignment, exposed_at)
       units = assignment.serving_units
-      read = publish_attributes(assignment.serving_attributes)
+      read = publish_attributes(assignment.serving_attributes, assignment.switchback_entry.switchback.source_roots)
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
@@ -1133,22 +1170,23 @@ class Context
       end
     end
 
+    # Keep an exception separately from the boolean rejection, including when it is true.
     def publish_failed?(result)
-      result.is_a?(Exception) ||
-        (result.respond_to?(:exception) && result.exception) ||
-        (result.respond_to?(:success?) && !result.success?)
+      return true if result.is_a?(Exception)
+
+      exception = result.exception if result.respond_to?(:exception)
+      return [exception] if exception
+
+      result.respond_to?(:success?) && !result.success?
     end
 
-    def raise_publish_failure(result)
-      if result.is_a?(StandardError)
-        raise result
-      elsif result.is_a?(Exception)
-        raise StandardError.new(result.message), cause: result
-      elsif result.respond_to?(:exception) && result.exception
-        raise_publish_failure(result.exception)
+    def raise_publish_failure(failure)
+      if failure.is_a?(StandardError)
+        raise failure
+      elsif failure.is_a?(Exception)
+        raise StandardError.new(failure.message), cause: failure
       else
-        status = result.respond_to?(:status) ? result.status : "unknown"
-        raise StandardError.new("Publish failed (status=#{status})")
+        raise StandardError.new("Publish failed (status=unknown)")
       end
     end
 
@@ -2386,11 +2424,13 @@ class Context
     # no longer a switchback, or of another generation. Caller holds
     # @assignment_mutex.
     def drop_switchback_epoch(name)
-      epoch = @switchbacks.epochs.delete(name)
+      epoch = @switchbacks.epochs[name]
       return if epoch.nil?
 
       epoch.periods.each { |period| @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}") }
       @assignment_cache.delete(name)
+      # Keep the epoch until every slot is gone so cancellation can be retried.
+      @switchbacks.epochs.delete(name)
     end
 
     # At most SWITCHBACK_RETAINED_PERIODS period indices per experiment; the
@@ -2403,8 +2443,8 @@ class Context
       return if epoch.periods.length <= SWITCHBACK_RETAINED_PERIODS
 
       evicted = epoch.periods[0] == period ? epoch.periods[1] : epoch.periods[0]
-      epoch.periods.delete(evicted)
       @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{evicted}")
+      epoch.periods.delete(evicted)
     end
 
     # Test seam: the cached slot of a switchback at the clock's current reading.
