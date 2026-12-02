@@ -57,10 +57,14 @@ class Context
   NO_RESPONSE = Object.new.freeze
   # The clock guard's interrupt mask, frozen so it is not allocated per read.
   DEFER_INTERRUPTS = { Object => :never }.freeze
+  # Symbol#name (Ruby 3.0+) returns a cached frozen String; to_s allocates.
+  SYMBOL_NAME = Symbol.method_defined?(:name)
+  # String#eql? as defined by String, for a name a subclass may redefine it on.
+  SAME_TEXT = String.instance_method(:eql?)
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
-                   :DEFER_INTERRUPTS
+                   :DEFER_INTERRUPTS, :SYMBOL_NAME, :SAME_TEXT
 
   attr_reader :pending_count
 
@@ -711,7 +715,6 @@ class Context
           end
 
           event = nil
-          dequeued = false
           if switchback_exposures.nil?
             event = publish_event(now_millis, @units, @attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
@@ -723,24 +726,26 @@ class Context
               raise
             end
           else
-            event, response, dequeued = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
-                                                                 drop_rejected)
+            event, response = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
+                                                       drop_rejected)
           end
 
           if event.nil?
             # Each request was logged as it was delivered and dequeued by the
             # helper; an empty batch (nothing but dropped exposures) too.
-            Thread.handle_interrupt(Object => :never) { remove_published(sent) } unless dequeued
             Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
+            response
+          elsif !switchback_exposures.nil?
+            # Rejected, already classified (once) by the helper; its events stay queued.
+            log_publish_failure(response)
             response
           elsif publish_failed?(response)
             log_publish_failure(response)
-            remove_published(sent) if drop_rejected && !dequeued
+            remove_published(sent) if drop_rejected
             response
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
-            # A lone switchback request was dequeued before the logger ran.
-            remove_published(sent) unless dequeued
+            remove_published(sent)
             # Claim a deferred close while still holding the lock, so only this
             # successful publish can carry it out; a request made by another
             # thread after a rejected publish waits for its own success.
@@ -855,13 +860,11 @@ class Context
     # clock rewind) is sent in a request of its own, with the units and
     # attributes its period read. Requests go in order and stop at the first
     # failure (close, with drop_rejected, drops the rejected request's events
-    # and sends the rest). Returns [event, response, dequeued]: the single
-    # request's event, or nil once more than one request was attempted (each
-    # logged); on a failure that stops the call, the failed request's event
-    # and response. dequeued is true when the helper already removed the
-    # handled events by identity, so flush must not remove a prefix. An
-    # exposure whose served cluster can't be rebuilt is dropped and logged,
-    # never sent with another cluster.
+    # and sends the rest). Each request is logged, and its events removed by
+    # identity, as it is handled. Returns [event, response]: the event is nil
+    # unless a rejected request stopped the call. An exposure whose served
+    # cluster can't be rebuilt is dropped and logged, never sent with another
+    # cluster.
     def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
       published_at = now_millis
       response = nil
@@ -903,15 +906,12 @@ class Context
         log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
       end
       # Nothing else to send; the dropped exposures are already dequeued.
-      return [nil, nil, true] if events.empty?
+      return [nil, nil] if events.empty?
 
-      done = []
-      complete = false
-      # The response of request `current` while it is not yet recorded in
-      # done. It is assigned in the same statement as the call, so an
-      # interrupt (or an error) between the publisher's return and the
-      # bookkeeping still leaves it for the ensure to classify; the network
-      # call itself keeps the caller's interrupt mask.
+      # The response of request `current` while it is not yet classified. It
+      # is assigned in the same statement as the call, so an interrupt between
+      # the publisher's return and the classification still leaves it for the
+      # ensure; the network call itself keeps the caller's interrupt mask.
       unrecorded = NO_RESPONSE
       current = nil
       begin
@@ -923,58 +923,34 @@ class Context
             log_error(e)
             raise
           end
-          if events.length == 1
-            # Accepted (or, for close, rejected and dropped): dequeued by
-            # identity (masked) before flush runs the logger, so a cancellation
-            # in that callback can't resend it and flush shifts no prefix that
-            # an event queued during the request now occupies.
-            handled = !publish_failed?(response) || drop_rejected
-            Thread.handle_interrupt(Object => :never) do
-              remove_delivered(sent, members) if handled
-              unrecorded = NO_RESPONSE
-              complete = true
-            end
-            return [event, response, handled]
+          # Classified once, and an accepted (or, for close, rejected) request
+          # dequeued by identity in the same masked step, before any callback
+          # runs. A check that raises leaves the request queued: unclassified,
+          # not rejected, and not checked again.
+          failed = Thread.handle_interrupt(DEFER_INTERRUPTS) do
+            unrecorded = NO_RESPONSE
+            rejected = publish_failed?(response)
+            remove_delivered(sent, [members[i]]) if !rejected || drop_rejected
+            rejected
           end
-
-          failed = publish_failed?(response)
           return [event, response] if failed && !drop_rejected
 
-          # Recorded before the logger runs, so a cancellation in a callback
-          # can't resend an accepted (or, for close, dropped) request.
-          done << members[i]
-          unrecorded = NO_RESPONSE
           if failed
             log_publish_failure(response)
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
           end
         end
-        # Dequeued by identity (masked) before reporting completion, so an
-        # interrupt at the hand-off to flush can't leave them queued.
-        Thread.handle_interrupt(Object => :never) do
-          remove_delivered(sent, done)
-          complete = true
-        end
-        [nil, response, true]
+        [nil, response]
       ensure
-        # A failure, an error or a cancellation (Timeout, Thread#kill) that
-        # stops the call keeps the requests already accepted (or, for close,
-        # dropped) out of the queue, including one whose response arrived
-        # but was not yet recorded; the interrupted, rejected (outside close)
-        # and unattempted ones stay queued. A completed call is dequeued
-        # already.
-        unless complete
-          Thread.handle_interrupt(Object => :never) do
-            # Classified before close's drop applies, so a response that raises
-            # from its predicates stays queued rather than counting as rejected.
-            if !unrecorded.equal?(NO_RESPONSE) && (!publish_failed?(unrecorded) || drop_rejected)
-              done << members[current]
+        # A cancellation (Timeout, Thread#kill) that lands after a response
+        # arrived and before it was classified still dequeues an accepted (or,
+        # for close, rejected) request; a check that raises keeps it queued.
+        unless unrecorded.equal?(NO_RESPONSE)
+          Thread.handle_interrupt(DEFER_INTERRUPTS) do
+            if !publish_failed?(unrecorded) || drop_rejected
+              remove_delivered(sent, [members[current]])
             end
-          ensure
-            # A response that raises from its predicates still leaves the
-            # requests accepted before it dequeued.
-            remove_delivered(sent, done) unless done.empty?
           end
         end
       end
@@ -984,19 +960,42 @@ class Context
     # of each of their cluster sources copied.
     def batch_attributes(switchback_exposures)
       roots = nil
-      switchback_exposures.each_value do |assignment|
+      since = nil
+      switchback_exposures.each do |exposure, assignment|
         source_roots = assignment.switchback_entry.switchback.source_roots
-        (roots ||= Set.new).merge(source_roots) unless source_roots.nil?
+        next if source_roots.nil?
+
+        (roots ||= Set.new).merge(source_roots)
+        since = exposure.exposed_at if since.nil? || exposure.exposed_at < since
       end
-      roots.nil? ? @attributes.dup : attributes_copying(roots)
+      roots.nil? ? @attributes.dup : attributes_copying(roots, since)
     end
 
-    # The attributes, with the value of each one named in roots copied.
-    def attributes_copying(roots)
-      @attributes.map do |attribute|
+    # The attributes, with the value of each one named in roots copied. With
+    # since, only the values a lookup at or after since can select are copied
+    # (for each root the latest set at or before since, and any set after it);
+    # an older value of a root can't be selected, so its attribute is kept as
+    # is (its name copied) and reused by later calls. A long-running context
+    # therefore does not copy its whole history on each new period or publish.
+    def attributes_copying(roots, since = nil)
+      kept = since.nil? ? nil : (@superseded_attributes ||= {}.compare_by_identity)
+      superseded = false
+      latest = nil
+      copies = @attributes.map do |attribute|
+        # Reused only for a lookup no earlier than the write that superseded
+        # it, so a clock rewound before that write still gets a copy.
+        reused, from = kept&.[](attribute)
+        next reused if !reused.nil? && since >= from && same_name?(reused.name, attribute.name)
+
         name = copy_attribute_name(attribute.name)
         # Classified by the copied name, the one that is published.
-        if roots.include?(cluster_name(name))
+        root = name.equal?(attribute.name) ? attribute_root(attribute) : cluster_name(name)
+        if roots.include?(root)
+          unless kept.nil? || attribute.set_at > since
+            previous = (latest ||= {})[root]
+            superseded ||= !previous.nil?
+            latest[root] = attribute if previous.nil? || attribute.set_at >= previous.set_at
+          end
           Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
         elsif name.equal?(attribute.name)
           attribute
@@ -1004,6 +1003,24 @@ class Context
           Attribute.new(name, attribute.value, attribute.set_at)
         end
       end
+      return copies unless superseded
+
+      # A value copied above that no lookup at or after since can select (a
+      # later write at or before since supersedes it) is kept as set instead,
+      # under its copied name, and reused by later calls.
+      @attributes.each_with_index do |attribute, i|
+        next if attribute.set_at > since
+
+        copy = copies[i]
+        next if copy.equal?(attribute) || kept[attribute]&.first.equal?(copy)
+
+        selected = latest[cluster_name(copy.name)]
+        next if selected.nil? || selected.equal?(attribute)
+
+        copies[i] = Attribute.new(copy.name, attribute.value, attribute.set_at)
+        kept[attribute] = [copies[i], selected.set_at].freeze
+      end
+      copies
     end
 
     # A mutable String name is copied (frozen), so a caller renaming the
@@ -1011,6 +1028,14 @@ class Context
     # are kept as they are.
     def copy_attribute_name(name)
       name.is_a?(String) && !name.frozen? ? name.dup.freeze : name
+    end
+
+    # Whether a name copied by copy_attribute_name still has the text of the
+    # name it was copied from (renamed in place since, it does not).
+    def same_name?(copy, name)
+      return copy.equal?(name) unless name.is_a?(String)
+
+      copy.equal?(name) || (copy.is_a?(String) && SAME_TEXT.bind_call(copy, name))
     end
 
     # Attribute copies with their values copied, for a request a publisher
@@ -2121,7 +2146,7 @@ class Context
     # cluster map takes the legacy path.
     # units maps unit type names to uids and attributes is the attribute list
     # read, so a publish can resolve the cluster again from its own payload.
-    def resolve_switchback_serving(entry, now, units = @units.transform_keys(&:to_s), attributes = @attributes)
+    def resolve_switchback_serving(entry, now, units, attributes)
       if entry.switchback.source_paths.nil?
         return Absmartly::Switchback::Serving.legacy(entry.data.unit_type, units)
       end
@@ -2136,9 +2161,13 @@ class Context
     # The attributes set so far, with the value of each cluster source copied,
     # so a caller that later changes the object it set can't change the
     # cluster the slot served or the body its exposure is published with.
-    def serving_snapshot(entry)
+    # The attributes set so far, with the value of each cluster source a
+    # lookup at or after now can select copied, so a caller that later
+    # changes the object it set can't change the cluster the slot served or
+    # the body its exposure is published with.
+    def serving_snapshot(entry, now)
       roots = entry.switchback.source_roots
-      roots.nil? ? @attributes.dup : attributes_copying(roots).freeze
+      roots.nil? ? @attributes.dup : attributes_copying(roots, now).freeze
     end
 
     # A String, Array or Hash is copied with dup, so a subclass and a default
@@ -2166,11 +2195,35 @@ class Context
       copies[value] = value
     end
 
+    # cluster_name of an attribute's name, computed once per attribute, so a
+    # long-running context's lookups do not redo it over the whole history on
+    # each new period. A name that can change (a caller's mutable String) is
+    # classified each time.
+    def attribute_root(attribute)
+      name = attribute.name
+      return cluster_name(name) if name.is_a?(String) && !name.frozen?
+
+      roots = (@attribute_roots ||= {}.compare_by_identity)
+      roots.fetch(attribute) { roots[attribute] = cluster_name(name) }
+    end
+
     # An attribute name as the published JSON writes it (UTF-8 text, so a
     # UTF-16 "city" is the Collector's "city"), trimmed. Names that have no
     # UTF-8 form never match a cluster path.
     def cluster_name(name)
-      text = name.to_s
+      text = if name.instance_of?(String)
+        name
+      elsif name.is_a?(Symbol)
+        SYMBOL_NAME ? name.name : name.to_s
+      elsif name.is_a?(String)
+        # A subclass is published as its JSON.
+        published = JSON.parse([name].to_json)[0]
+        return nil unless published.is_a?(String)
+
+        published
+      else
+        name.to_s
+      end
       unless text.ascii_only?
         text = if text.encoding == Encoding::BINARY
           # Published as UTF-8 text when the bytes are valid UTF-8 (as values are).
@@ -2182,7 +2235,7 @@ class Context
         end
       end
       text.strip
-    rescue EncodingError, ArgumentError
+    rescue EncodingError, ArgumentError, JSON::JSONError
       # Invalid bytes have no JSON text (strip raises EncodingError on them,
       # or ArgumentError when one leads), so the name matches no path rather
       # than failing the read.
@@ -2195,7 +2248,7 @@ class Context
     def latest_attribute(name, now, attributes)
       selected = nil
       attributes.each do |attribute|
-        next unless attribute.set_at <= now && cluster_name(attribute.name) == name
+        next unless attribute.set_at <= now && attribute_root(attribute) == name
         selected = attribute if selected.nil? || attribute.set_at >= selected.set_at
       end
       selected
@@ -2224,7 +2277,7 @@ class Context
         # exposure that the final payload no longer resolves to this cluster is
         # published with these.
         units = @units.transform_keys(&:to_s).freeze
-        attributes = serving_snapshot(entry)
+        attributes = serving_snapshot(entry, now)
         serving = resolve_switchback_serving(entry, now, units, attributes)
         read_at = now
       end
@@ -2272,16 +2325,10 @@ class Context
       assignment.attrs_seq = @attrs_seq
       assignment.variant = 0
 
-      if serving.status == Absmartly::Switchback::Serving::ABSENT
-        assignment.unit_type = switchback_fallback_unit_type(entry)
-        assignment.eligible = false
-        assignment.switchback_silent = true
-        return
-      end
-
-      assignment.unit_type = serving.unit_type
-      assignment.assigned = true
-      if serving.status == Absmartly::Switchback::Serving::INELIGIBLE
+      absent = serving.status == Absmartly::Switchback::Serving::ABSENT
+      assignment.unit_type = absent ? switchback_fallback_unit_type(entry) : serving.unit_type
+      assignment.assigned = !absent
+      if absent || serving.status == Absmartly::Switchback::Serving::INELIGIBLE
         assignment.eligible = false
         assignment.switchback_silent = true
         return

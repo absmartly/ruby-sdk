@@ -159,22 +159,36 @@ module Absmartly
                   when Integer, true, false then root_value
                   when String
                     # As published: UTF-8 text, so a UTF-16 string keys like its UTF-8 twin.
-                    return utf8_string(root_value) if keys.length == 1
+                    # A subclass may publish other JSON, so it goes through its JSON below.
+                    if root_value.instance_of?(String)
+                      return utf8_string(root_value) if keys.length == 1
 
-                    root_value
+                      root_value
+                    else
+                      json_value(root_value)
+                    end
                   else
                     return nil unless acyclic_within_depth?(root_value, {}.compare_by_identity, 0)
 
-                    begin
-                      JSON.parse([root_value].to_json)[0]
-                    rescue StandardError
-                      return nil
-                    end
+                    json_value(root_value)
         end
+        return nil if decoded.equal?(UNPUBLISHABLE)
+
         resolve_from(decoded, 1)
       end
 
+      # A root value with no JSON encoding: it keys no cluster.
+      UNPUBLISHABLE = Object.new.freeze
+      private_constant :UNPUBLISHABLE
+
       private
+        # The value's JSON encoding decoded back, or UNPUBLISHABLE when it has none.
+        def json_value(value)
+          JSON.parse([value].to_json)[0]
+        rescue StandardError
+          UNPUBLISHABLE
+        end
+
         # The string's JSON encoding decoded back, or nil when it has none.
         def utf8_string(value)
           return value if value.encoding == Encoding::UTF_8 && value.valid_encoding?

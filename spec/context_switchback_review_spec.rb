@@ -746,26 +746,31 @@ module ContextSwitchbackReviewSpec
       expect(errors.count { |e| e.include?("dropped") }).to eq(1)
     end
 
-    # An interrupt posted as a fully delivered split publish dequeues can't leave it queued.
-    it "keeps a fully delivered split publish dequeued when an interrupt lands on the removal" do
-      sent = []
-      publisher = Object.new
-      publisher.define_singleton_method(:publish) do |_c, e|
-        sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
-        OpenStruct.new(success?: true)
+    # An interrupt posted as a delivered request is dequeued can't leave that request queued; the
+    # requests after it stay queued for the next publish.
+    [[1, 1], [2, 0]].each do |removal, pending|
+      it "keeps a delivered split request dequeued when an interrupt lands on removal #{removal}" do
+        sent = []
+        publisher = Object.new
+        publisher.define_singleton_method(:publish) do |_c, e|
+          sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
+          OpenStruct.new(success?: true)
+        end
+        context = split_publish_context(publisher)
+        stop = Class.new(StandardError)
+        me = Thread.current
+        calls = 0
+        allow(context).to receive(:remove_delivered).and_wrap_original do |original, *args|
+          calls += 1
+          me.raise(stop.new) if calls == removal
+          original.call(*args)
+        end
+        expect { context.publish }.to raise_error(stop)
+        expect(context.pending_count).to eq(pending)
+        context.publish
+        expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+        expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
       end
-      context = split_publish_context(publisher)
-      stop = Class.new(StandardError)
-      me = Thread.current
-      # Posted as the delivered requests are removed (by identity); the removal must still finish.
-      allow(context).to receive(:remove_delivered).and_wrap_original do |original, *args|
-        me.raise(stop.new)
-        original.call(*args)
-      end
-      expect { context.publish }.to raise_error(stop)
-      expect(context.pending_count).to eq(0)
-      context.publish
-      expect(sent.length).to eq(2)
     end
 
     # A binary name holding UTF-8 text is published as that text, so a same-millisecond binary
@@ -1389,6 +1394,237 @@ module ContextSwitchbackReviewSpec
         OpenStruct.new(success?: true)
       end
       publisher
+    end
+
+    it "keeps a close request queued when its response raises once and then reports a rejection" do
+      sent = []
+      flaky = Object.new
+      checks = 0
+      flaky.define_singleton_method(:success?) do
+        checks += 1
+        raise IOError, "unreadable response" if checks == 1
+
+        false
+      end
+      flaky.define_singleton_method(:status) { 503 }
+      context = lone_publish_context(recording_publisher(sent, [flaky]))
+      expect { context.close }.to raise_error(IOError)
+      expect([context.pending_count, context.closed?]).to eq([2, false])
+      context.close
+      expect(context.closed?).to be(true)
+      expect(sent.length).to eq(2)
+    end
+
+    it "keeps an unclassified split close request queued when its response raises once" do
+      sent = []
+      flaky = Object.new
+      checks = 0
+      flaky.define_singleton_method(:success?) do
+        checks += 1
+        raise IOError, "unreadable response" if checks == 1
+
+        false
+      end
+      flaky.define_singleton_method(:status) { 503 }
+      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true), flaky]))
+      expect { context.close }.to raise_error(IOError)
+      expect(context.pending_count).to eq(1)
+      context.close
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(%w[exp_sb exp_sb])
+    end
+
+    # A String subclass whose JSON is another city: the cluster is the one the request sends, so an
+    # allow-list naming only the Ruby text admits nothing.
+    it "keys the cluster by the JSON a String subclass value publishes" do
+      published_as = Class.new(String) do
+        def to_json(*args)
+          "Faro".to_json(*args)
+        end
+      end
+      sent = []
+      context = create_context([switchback(switchbackClusterValues: ["Lisboa"])],
+                               attributes: { "city" => published_as.new("Lisboa") },
+                               publisher: recording_attributes_publisher(sent))
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      slot = context.send(:switchback_resolution_for_test, "exp_sb")
+      expect([slot.eligible, slot.switchback_silent]).to eq([false, true])
+
+      allowed = create_context([switchback(switchbackClusterValues: ["Faro"])],
+                               attributes: { "city" => published_as.new("Lisboa") })
+      allowed.treatment("exp_sb")
+      expect(allowed.send(:switchback_resolution_for_test, "exp_sb").eligible).to be(true)
+    end
+
+    # A String subclass name whose JSON is "city" is the cluster source the request carries.
+    it "matches a String subclass attribute name by its published JSON" do
+      published_as = Class.new(String) do
+        def to_json(*args)
+          "city".to_json(*args)
+        end
+      end
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute(published_as.new("town"), "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
+    # A new period copies only the cluster values it can select: the allocations of a long-running
+    # context that writes its cluster each period grow linearly, not with the square of the periods.
+    it "does not re-copy the cluster history on each new period" do
+      context = create_context([switchback], attributes: {})
+      measure = lambda do |periods|
+        GC.start
+        before = GC.stat(:total_allocated_objects)
+        periods.times do |i|
+          context.set_attribute("city", +"city#{i % 4}")
+          context.peek_treatment("exp_sb")
+          clock.now += HOUR
+        end
+        GC.stat(:total_allocated_objects) - before
+      end
+      clock.now = ANCHOR + 10
+      measure.call(200)
+      first = measure.call(200)
+      second = measure.call(200)
+      expect(second).to be < first * 1.5
+    end
+
+    # A clock rewound into a period whose read predates later writes still serves, and attributes,
+    # the value set before that read.
+    it "keeps the value an earlier read selects after the history is bounded" do
+      recorded = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        exposure = event.exposures&.first
+        unless exposure.nil?
+          # The Collector's cluster: the latest city set at or before exposedAt.
+          city = event.attributes.select { |a| a.name.to_s == "city" && a.set_at <= exposure.exposed_at }
+                      .max_by(&:set_at)&.value
+          recorded << city
+        end
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      clock.now = ANCHOR + HOUR + 10
+      context.set_attribute("city", +"Faro")
+      context.peek_treatment("exp_sb")
+      clock.now = ANCHOR + 20
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.publish
+      expect(recorded).to eq(["Lisboa"])
+    end
+
+    # Raised at the line that classifies a response, after the publisher returned and before the
+    # classification's mask: the ensure classifies it once, dequeuing an accepted request.
+    [[true, 0, 1], [false, 2, 2]].each do |accepted, pending, sends|
+      it "classifies a response interrupted before its mask in the ensure (accepted: #{accepted})" do
+        sent = []
+        response = OpenStruct.new(success?: accepted, status: 503)
+        context = lone_publish_context(recording_publisher(sent, [response]))
+        stop = Class.new(StandardError)
+        source = Context.instance_method(:publish_with_switchbacks).source_location.first
+        line = File.readlines(source).index { |l| l.strip == "failed = Thread.handle_interrupt(DEFER_INTERRUPTS) do" } + 1
+        trace = TracePoint.new(:line) do |tp|
+          next unless tp.path == source && tp.lineno == line
+
+          trace.disable
+          raise stop
+        end
+        trace.enable
+        expect { context.publish }.to raise_error(stop)
+        trace.disable
+        expect(context.pending_count).to eq(pending)
+        context.publish
+        expect(sent.length).to eq(sends)
+      end
+    end
+
+    # A value set after the batch's first exposure, which a later exposure selects, is copied with
+    # the batch: a caller changing it in place after the check can't change the cluster it publishes.
+    it "copies a later exposure's cluster value in the batch body" do
+      sent = []
+      context = create_context([switchback], attributes: {}, publisher: recording_attributes_publisher(sent))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.treatment("exp_sb")
+      clock.now = ANCHOR + HOUR + 10
+      faro = +"Faro"
+      context.set_attribute("city", faro)
+      context.treatment("exp_sb")
+      checked = false
+      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
+        result = original.call(*args)
+        faro.replace("Porto") unless checked
+        checked = true
+        result
+      end
+      context.publish
+      expect(sent.flat_map(&:last)).to eq(%w[Lisboa Faro])
+    end
+
+    # A superseded attribute whose name is renamed in place is published under its new name: the
+    # copy kept for it is dropped once the name changes.
+    it "publishes a superseded attribute under the name it was renamed to" do
+      names = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        names << event.attributes.map { |a| a.name.to_s }
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      name = +"city"
+      context.set_attribute(name, +"Lisboa")
+      context.set_attribute("city", +"Faro")
+      context.treatment("exp_sb")
+      name.replace("town")
+      context.publish
+      expect(names).to eq([%w[town city]])
+    end
+
+    # Publishing each period copies only the cluster values the batch can select, so its allocations
+    # do not grow with the periods a long-running context has seen.
+    it "does not re-copy the cluster history on each publish" do
+      context = create_context([switchback], attributes: {})
+      measure = lambda do |periods|
+        GC.start
+        before = GC.stat(:total_allocated_objects)
+        periods.times do |i|
+          context.set_attribute("city", +"city#{i % 4}")
+          context.treatment("exp_sb")
+          context.publish
+          clock.now += HOUR
+        end
+        GC.stat(:total_allocated_objects) - before
+      end
+      clock.now = ANCHOR + 10
+      measure.call(200)
+      first = measure.call(200)
+      second = measure.call(200)
+      expect(second).to be < first * 1.5
+    end
+
+    # A value kept uncopied once a later write superseded it is copied again for a slot whose read a
+    # rewound clock puts before that write: the caller changing it in place can't change that slot.
+    it "copies a superseded value again for a read before the write that superseded it" do
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      lisboa = +"Lisboa"
+      context.set_attribute("city", lisboa)
+      clock.now = ANCHOR + HOUR + 10
+      context.set_attribute("city", +"Faro")
+      context.peek_treatment("exp_sb")
+      clock.now = ANCHOR + 20
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      lisboa.replace("Porto")
+      expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq("Lisboa")
+      snapshot = context.send(:switchback_resolution_for_test, "exp_sb").serving_attributes
+      expect(snapshot.find { |a| a.set_at == ANCHOR + 10 }.value).to eq("Lisboa")
     end
   end
 end
