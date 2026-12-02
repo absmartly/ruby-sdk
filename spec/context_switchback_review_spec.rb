@@ -2256,5 +2256,97 @@ module ContextSwitchbackReviewSpec
       context = create_context([switchback])
       expect(context.instance_variables).to include(:@superseded_attributes)
     end
+
+    # A publisher that keeps or edits the attribute rows of any request it is given can't change a
+    # later switchback period: Lisboa (variant 1) at +10, Faro (variant 0) at +11.
+    def edited_rows_context(publisher)
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      clock.now = ANCHOR + 11
+      context.set_attribute("city", +"Faro")
+      context
+    end
+
+    def row_editing_publisher(&edit)
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        edit.call(event.attributes) unless event.attributes.nil?
+        OpenStruct.new(success?: true)
+      end
+      publisher
+    end
+
+    it "keeps a later period's cluster when a goal-only publish's rows are edited" do
+      context = edited_rows_context(row_editing_publisher { |rows| rows.first.set_at += 2 * HOUR })
+      context.track("goal")
+      context.publish
+      clock.now = ANCHOR + 3 * HOUR
+      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
+    end
+
+    it "keeps a later period's cluster when a goal-only publish after a switchback publish is edited" do
+      context = edited_rows_context(row_editing_publisher { |rows| rows.last.set_at += 5 * HOUR if rows.length == 2 })
+      context.treatment("exp_sb")
+      context.publish
+      context.track("goal")
+      context.publish
+      clock.now = ANCHOR + 3 * HOUR
+      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
+    end
+
+    it "keeps a later period's cluster when a non-cluster row of a switchback batch is renamed" do
+      renamed = false
+      publisher = row_editing_publisher do |rows|
+        row = rows.find { |a| a.name.to_s == "region" }
+        next if row.nil? || renamed
+
+        renamed = true
+        row.name = "city"
+        row.set_at = ANCHOR + 12
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Faro")
+      context.set_attribute("region", +"Lisboa")
+      context.treatment("exp_sb")
+      context.publish
+      expect(renamed).to be(true)
+      clock.now = ANCHOR + 3 * HOUR
+      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
+    end
+
+    # Without switchbacks, a publish passes the context's rows as 1.4.0 did.
+    it "passes the context's own rows when no switchback is served" do
+      seen = nil
+      publisher = row_editing_publisher { |rows| seen = rows }
+      context = create_context([unit_experiment(2, "exp_unit")], attributes: { "tier" => "gold" }, publisher: publisher)
+      context.track("goal")
+      context.publish
+      expect(seen.first).to equal(context.send(:attributes).first)
+    end
+
+    # Without switchbacks too, finalize acts on its publish's one verdict of a response.
+    [[false, true], [true, false]].each do |first, second|
+      it "finalizes an ordinary publish by its one verdict (#{first} then #{second})" do
+        checks = 0
+        response = Object.new
+        response.define_singleton_method(:success?) do
+          checks += 1
+          checks == 1 ? first : second
+        end
+        response.define_singleton_method(:status) { 503 }
+        context = create_context([unit_experiment(2, "exp_unit")], publisher: recording_publisher([], [response]))
+        context.treatment("exp_unit")
+        if first
+          context.finalize
+          expect([context.finalized?, context.pending_count]).to eq([true, 0])
+        else
+          expect { context.finalize }.to raise_error(StandardError)
+          expect([context.finalized?, context.pending_count]).to eq([false, 1])
+        end
+        expect(checks).to eq(1)
+      end
+    end
   end
 end

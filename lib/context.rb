@@ -721,7 +721,11 @@ class Context
 
           event = nil
           if switchback_exposures.nil?
-            event = publish_event(now_millis, @units, @attributes, exposures, achievements)
+            # With switchbacks served, the request gets its own attribute rows,
+            # so a publisher editing them can't change a later period's
+            # cluster; without, the rows are passed as in 1.4.0.
+            attributes = @switchbacks.nil? ? @attributes : @attributes.map { |a| Attribute.new(a.name, a.value, a.set_at) }
+            event = publish_event(now_millis, @units, attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
             begin
@@ -1005,9 +1009,11 @@ class Context
             latest[root] = attribute if previous.nil? || attribute.set_at >= previous.set_at
           end
           Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
-        elsif name.equal?(attribute.name)
+        elsif name.equal?(attribute.name) && !outbound
           attribute
         else
+          # A publisher-owned request gets its own row: editing it can't
+          # change the context's attributes or a later period's cluster.
           Attribute.new(name, attribute.value, attribute.set_at)
         end
       end
