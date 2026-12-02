@@ -138,6 +138,19 @@ module ContextHoldoutsSpec
       expect(exposures_of(context)).to eq([holdout_exposure(11, "holdout_a", 0)])
     end
 
+    # 7.25 hashes as "7", as in the JavaScript SDK; Float#to_s ("7.25") lands on arm 1.
+    it "hashes a Float unit like its toFixed(0) text for the holdout arm" do
+      arms = [7.25, "7", "7.25"].map do |uid|
+        published.clear
+        context = create_context(data_of([experiment(1, "exp_holdout_in", holdout_ids: [11])],
+                                         [holdout(11, "holdout_a", HOLDOUT_A, split: [0.5, 0.5])]),
+                                 units: { UNIT_TYPE => uid })
+        context.treatment("exp_holdout_in")
+        exposures_of(context).find { |e| e[1] == "holdout_a" }[3]
+      end
+      expect(arms).to eq([0, 0, 1])
+    end
+
     it "exposes a not-held-out unit normally plus the holdout at arm 1" do
       context = create_context(data_of([experiment(1, "exp_holdout_out", holdout_ids: [11])],
                                        [holdout(11, "holdout_a", HOLDOUT_A)]), units: { UNIT_TYPE => UID_NOT_HELD_OUT })
