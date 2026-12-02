@@ -1871,6 +1871,17 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    # A leading NUL is trimmed where this Ruby's strip trims it (not on 2.7), as the published name is.
+    it "serves a cluster set under a name with a leading NUL where strip trims it" do
+      skip "this Ruby's strip keeps a leading NUL" unless "\0city".strip == "city"
+
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute("\0city", "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
     # Declared with the other ivars: added lazily by a context's first switchback publish, it would
     # change the context's object shape and slow its later reads.
     it "declares the superseded-attributes cache when the context is created" do
