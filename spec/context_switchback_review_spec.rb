@@ -1858,5 +1858,24 @@ module ContextSwitchbackReviewSpec
       # snapshot copy is retained beyond that.
       expect(count.call - before).to be <= 2 * 200 + 20
     end
+
+    # A cluster attribute name padded with any character String#strip removes at either end is the
+    # Collector's trimmed name (a leading NUL is left to strip, whose handling of it varies by Ruby).
+    ["city ", "city\t", "\tcity", "\ncity", "city\n", "\rcity\v", "city\0", "\fcity"].each do |padded|
+      it "serves a cluster set under the padded name #{padded.inspect}" do
+        context = create_context([switchback], attributes: {})
+        clock.now = ANCHOR + 10
+        context.set_attribute(padded, "Lisboa")
+        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        expect(context.pending_count).to eq(1)
+      end
+    end
+
+    # Declared with the other ivars: added lazily by a context's first switchback publish, it would
+    # change the context's object shape and slow its later reads.
+    it "declares the superseded-attributes cache when the context is created" do
+      context = create_context([switchback])
+      expect(context.instance_variables).to include(:@superseded_attributes)
+    end
   end
 end
