@@ -1585,28 +1585,6 @@ module ContextSwitchbackReviewSpec
       expect(names).to eq([%w[town city]])
     end
 
-    # Publishing each period copies only the cluster values the batch can select, so its allocations
-    # do not grow with the periods a long-running context has seen.
-    it "does not re-copy the cluster history on each publish" do
-      context = create_context([switchback], attributes: {})
-      measure = lambda do |periods|
-        GC.start
-        before = GC.stat(:total_allocated_objects)
-        periods.times do |i|
-          context.set_attribute("city", +"city#{i % 4}")
-          context.treatment("exp_sb")
-          context.publish
-          clock.now += HOUR
-        end
-        GC.stat(:total_allocated_objects) - before
-      end
-      clock.now = ANCHOR + 10
-      measure.call(200)
-      first = measure.call(200)
-      second = measure.call(200)
-      expect(second).to be < first * 1.5
-    end
-
     # A value kept uncopied once a later write superseded it is copied again for a slot whose read a
     # rewound clock puts before that write: the caller changing it in place can't change that slot.
     it "copies a superseded value again for a read before the write that superseded it" do
@@ -2226,30 +2204,6 @@ module ContextSwitchbackReviewSpec
       expect(credited_clusters(bodies)).to eq(["Lisboa"])
     end
 
-    # A publish gets fresh attribute rows, but deep-copies only the values its batch can select: the
-    # value copies per period stay the same however much history the context holds.
-    it "deep-copies a bounded number of values per publish as the history grows" do
-      context = create_context([switchback], attributes: {})
-      copies = 0
-      allow(context).to receive(:copy_attribute_value).and_wrap_original do |original, *args|
-        copies += 1 if args.length == 1
-        original.call(*args)
-      end
-      clock.now = ANCHOR + 10
-      measure = lambda do |periods|
-        before = copies
-        periods.times do |i|
-          context.set_attribute("city", +"city#{i % 4}")
-          context.treatment("exp_sb")
-          context.publish
-          clock.now += HOUR
-        end
-        copies - before
-      end
-      measure.call(50)
-      expect(measure.call(50)).to eq(measure.call(50))
-    end
-
     # Declared with the other ivars: added lazily by a context's first switchback publish, it would
     # change the context's object shape and slow its later reads.
     it "declares the superseded-attributes cache when the context is created" do
@@ -2314,6 +2268,36 @@ module ContextSwitchbackReviewSpec
       expect(renamed).to be(true)
       clock.now = ANCHOR + 3 * HOUR
       expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
+    end
+
+    [false, true].each do |split|
+      it "isolates in-place edits to request names and nested values (split: #{split})" do
+        requests = 0
+        publisher = row_editing_publisher do |rows|
+          requests += 1
+          rows.each do |row|
+            row.name.replace("town") if row.name == "geo" && !row.name.frozen?
+            row.value.fetch("city").replace("Lisboa") if row.value.is_a?(Hash)
+            row.value.replace("changed") if row.name == "tier"
+          end
+        end
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })],
+                                 attributes: {}, publisher: publisher)
+        context.set_attribute(+"geo", { "city" => +"Faro" })
+        context.set_attribute("tier", +"gold")
+        if split
+          context.treatment("exp_sb")
+          context.set_attribute("geo", { "city" => +"Porto" })
+        end
+        context.track("goal")
+        context.publish
+        expect(requests).to eq(split ? 2 : 1)
+        expect(context.get_attribute("tier")).to eq("gold")
+        expect(context.get_attribute("geo")).to eq("city" => (split ? "Porto" : "Faro"))
+        clock.now = ANCHOR + 3 * HOUR
+        context.treatment("exp_sb")
+        expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq(split ? "Porto" : "Faro")
+      end
     end
 
     # Without switchbacks, a publish passes the context's rows as 1.4.0 did.

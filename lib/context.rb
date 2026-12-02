@@ -724,7 +724,7 @@ class Context
             # With switchbacks served, the request gets its own attribute rows,
             # so a publisher editing them can't change a later period's
             # cluster; without, the rows are passed as in 1.4.0.
-            attributes = @switchbacks.nil? ? @attributes : @attributes.map { |a| Attribute.new(a.name, a.value, a.set_at) }
+            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes)
             event = publish_event(now_millis, @units, attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
@@ -880,7 +880,7 @@ class Context
       # cluster-source values are copied, so the request carries the values
       # that were checked even if the caller changes them in place.
       units = @units.dup
-      attributes = batch_attributes(switchback_exposures)
+      attributes = publish_attributes(@attributes)
       separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       events = []
@@ -959,31 +959,17 @@ class Context
       [nil, response]
     end
 
-    # The attributes for a batch holding switchback exposures, with the value
-    # of each of their cluster sources copied.
-    def batch_attributes(switchback_exposures)
-      roots = nil
-      since = nil
-      switchback_exposures.each do |exposure, assignment|
-        source_roots = assignment.switchback_entry.switchback.source_roots
-        next if source_roots.nil?
-
-        (roots ||= Set.new).merge(source_roots)
-        since = exposure.exposed_at if since.nil? || exposure.exposed_at < since
+    # Publisher-owned snapshots do not share attribute rows or copyable values
+    # with the context. Copy before checking attribution, not after dispatch.
+    def publish_attributes(attributes)
+      attributes.map do |attribute|
+        Attribute.new(copy_attribute_name(attribute.name), copy_attribute_value(attribute.value), attribute.set_at)
       end
-      roots.nil? ? @attributes.dup : attributes_copying(roots, since, outbound: true)
     end
 
-    # The attributes, with the value of each one named in roots copied. Only
-    # the values a lookup at or after since can select are copied (for each
-    # root the latest set at or before since, and any set after it); an older
-    # value of a root can't be selected, so its attribute is kept as is (its
-    # name copied) and reused by later calls. A long-running context therefore
-    # does not copy its whole history on each new period or publish. An
-    # outbound snapshot gets a fresh row for each reused record, so a
-    # publisher editing its request can't change the SDK's kept history. The
-    # row's value is the caller's own, as an ordinary publish sends it.
-    def attributes_copying(roots, since, outbound: false)
+    # Preserve history for fallback publishes without deep-copying values that
+    # a lookup at or after since cannot select for this period.
+    def attributes_copying(roots, since)
       kept = (@superseded_attributes ||= {}.compare_by_identity)
       superseded = false
       latest = nil
@@ -996,7 +982,7 @@ class Context
         reused, superseder, superseder_root = kept[attribute]
         if !reused.nil? && since >= superseder.set_at && same_name?(reused.name, attribute.name) &&
            superseder_root == cluster_name(superseder.name)
-          next outbound ? Attribute.new(reused.name, reused.value, reused.set_at) : reused
+          next reused
         end
 
         name = copy_attribute_name(attribute.name)
@@ -1009,11 +995,9 @@ class Context
             latest[root] = attribute if previous.nil? || attribute.set_at >= previous.set_at
           end
           Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
-        elsif name.equal?(attribute.name) && !outbound
+        elsif name.equal?(attribute.name)
           attribute
         else
-          # A publisher-owned request gets its own row: editing it can't
-          # change the context's attributes or a later period's cluster.
           Attribute.new(name, attribute.value, attribute.set_at)
         end
       end
@@ -1035,7 +1019,7 @@ class Context
         # root is selected's cluster name; frozen, so the record keeps it.
         cached = Attribute.new(copy.name, attribute.value, attribute.set_at)
         kept[attribute] = [cached, selected, root.frozen? ? root : root.dup.freeze].freeze
-        copies[i] = outbound ? Attribute.new(cached.name, cached.value, cached.set_at) : cached
+        copies[i] = cached
       end
       copies
     end
@@ -1096,7 +1080,7 @@ class Context
     # exposedAt instead.
     def served_payload(assignment, exposed_at)
       units = assignment.serving_units
-      read = assignment.serving_attributes.map { |a| Attribute.new(a.name, copy_attribute_value(a.value), a.set_at) }
+      read = publish_attributes(assignment.serving_attributes)
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
