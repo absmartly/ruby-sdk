@@ -929,7 +929,7 @@ module ContextSwitchbackReviewSpec
         name.replace("city") if n.equal?(name)
         copied
       end
-      snapshot = context.send(:attributes_copying, Set["region"])
+      snapshot = context.send(:attributes_copying, Set["region"], clock.now)
       expect(calls).to eq(1)
       expect(snapshot[0].name).to eq("region")
       expect(snapshot[0].value).not_to equal(context.send(:attributes)[0].value)
@@ -1173,8 +1173,6 @@ module ContextSwitchbackReviewSpec
     [true, false].each do |split|
       it "keeps an accepted #{split ? 'split' : 'lone'} request dequeued when an interrupt lands after the publisher returns" do
         sent = []
-        stop = Class.new(StandardError)
-        me = Thread.current
         publisher = Object.new
         publisher.define_singleton_method(:publish) do |_c, e|
           sent << [e.exposures&.map(&:name), e.goals&.map(&:name)]
@@ -1189,17 +1187,12 @@ module ContextSwitchbackReviewSpec
             c.track("goal")
           end
         end
-        # Delivered once the SDK holds the publisher's response, before it records the request: the
-        # first check of the response is where an asynchronous interrupt can land.
-        raised = false
-        allow(context).to receive(:publish_failed?).and_wrap_original do |original, *args|
-          unless raised
-            raised = true
-            me.raise(stop.new)
-          end
-          original.call(*args)
-        end
+        # The response has not yet been inspected, so cancellation is raised
+        # at the handoff; ensure performs the first inspection under the caller's mask.
+        trace, stop = raise_at_classification(1)
+        trace.enable
         expect { context.publish }.to raise_error(stop)
+        trace.disable
         context.publish
         # Every event was accepted exactly once.
         expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
@@ -1317,8 +1310,10 @@ module ContextSwitchbackReviewSpec
     it "keeps the second accepted request dequeued when interrupted after its response" do
       sent = []
       context = split_publish_context(recording_publisher(sent))
-      stop = interrupt_on_check(context, [2])
+      trace, stop = raise_at_classification(2)
+      trace.enable
       expect { context.publish }.to raise_error(stop)
+      trace.disable
       context.publish
       expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
       expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
@@ -1328,19 +1323,22 @@ module ContextSwitchbackReviewSpec
     it "drops a close-rejected request interrupted before its response was recorded" do
       sent = []
       context = lone_publish_context(recording_publisher(sent, [OpenStruct.new(success?: false, status: 503)]))
-      stop = interrupt_on_check(context, [1])
+      trace, stop = raise_at_classification(1)
+      trace.enable
       expect { context.close }.to raise_error(stop)
+      trace.disable
       expect(context.pending_count).to eq(0)
       expect(sent.length).to eq(1)
     end
 
-    it "defers an interrupt posted while an unrecorded response is classified" do
+    it "keeps an interrupted response inspection unclassified and retryable" do
       sent = []
       context = lone_publish_context(recording_publisher(sent))
-      stop = interrupt_on_check(context, [1, 2])
+      stop = interrupt_on_check(context, [1])
       expect { context.publish }.to raise_error(stop)
+      expect(context.pending_count).to eq(2)
       context.publish
-      expect(sent.length).to eq(1)
+      expect(sent.length).to eq(2)
       expect(context.pending_count).to eq(0)
     end
 
@@ -1528,7 +1526,7 @@ module ContextSwitchbackReviewSpec
         context = lone_publish_context(recording_publisher(sent, [response]))
         stop = Class.new(StandardError)
         source = Context.instance_method(:publish_with_switchbacks).source_location.first
-        line = File.readlines(source).index { |l| l.strip == "failed = Thread.handle_interrupt(DEFER_INTERRUPTS) do" } + 1
+        line = File.readlines(source).index { |l| l.strip == "inspecting = true" } + 1
         trace = TracePoint.new(:line) do |tp|
           next unless tp.path == source && tp.lineno == line
 
@@ -1772,7 +1770,7 @@ module ContextSwitchbackReviewSpec
     # (not an earlier one) and close's drop never applies to a response that raises.
     def raise_at_classification(hit)
       source = Context.instance_method(:publish_with_switchbacks).source_location.first
-      line = File.readlines(source).index { |l| l.strip == "failed = Thread.handle_interrupt(DEFER_INTERRUPTS) do" } + 1
+      line = File.readlines(source).index { |l| l.strip == "inspecting = true" } + 1
       stop = Class.new(StandardError)
       hits = 0
       trace = TracePoint.new(:line) do |tp|
@@ -1880,6 +1878,376 @@ module ContextSwitchbackReviewSpec
       context.set_attribute("\0city", "Lisboa")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
       expect(context.pending_count).to eq(1)
+    end
+
+    # A response predicate is application code, not part of the masked queue commit.
+    [false, true].each do |split|
+      it "cancels a blocked response predicate and releases the publish lock (split: #{split})" do
+        entered = Queue.new
+        release = Queue.new
+        sent = []
+        checks = 0
+        response = Object.new
+        response.define_singleton_method(:success?) do
+          checks += 1
+          entered << true
+          release.pop
+          true
+        end
+        responses = split ? [OpenStruct.new(success?: true), response] : [response]
+        context = split ? split_publish_context(recording_publisher(sent, responses)) :
+          lone_publish_context(recording_publisher(sent, responses))
+        stop = Class.new(StandardError)
+        worker = Thread.new do
+          context.publish
+        rescue stop
+          :cancelled
+        end
+        Timeout.timeout(5) { entered.pop }
+        worker.raise(stop.new)
+        stopped = worker.join(0.5)
+        release << true
+        worker.join(5)
+        expect(stopped).not_to be_nil, "response predicate deferred cancellation"
+        expect(worker.value).to eq(:cancelled)
+        expect(checks).to eq(1)
+        expect(context.pending_count).to eq(split ? 1 : 2)
+        context.publish
+        expect(context.pending_count).to eq(0)
+        expect(sent.flat_map { |_, goals| goals || [] }).to eq(split ? ["goal"] : %w[goal goal])
+      ensure
+        release << true if release
+        worker&.kill
+        worker&.join(5)
+      end
+    end
+
+    %i[success? exception].each do |predicate|
+      it "lets Timeout cancel #{predicate} without reinspecting or dropping the request" do
+        checks = 0
+        response = Object.new
+        response.define_singleton_method(predicate) do
+          checks += 1
+          sleep 5
+          predicate == :success?
+        end
+        context = lone_publish_context(recording_publisher([], [response]))
+        expect { Timeout.timeout(0.03) { context.publish } }.to raise_error(Timeout::Error)
+        expect([checks, context.pending_count]).to eq([1, 2])
+        context.publish
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
+    it "cancels inspection in handoff cleanup without applying close's rejection drop" do
+      entered = Queue.new
+      release = Queue.new
+      response = Object.new
+      response.define_singleton_method(:success?) do
+        entered << true
+        release.pop
+        true
+      end
+      context = lone_publish_context(recording_publisher([], [response]))
+      trace, stop = raise_at_classification(1)
+      worker = Thread.new do
+        trace.enable(target_thread: Thread.current) { context.close }
+      rescue stop
+        :cancelled
+      end
+      Timeout.timeout(5) { entered.pop }
+      worker.raise(stop.new)
+      stopped = worker.join(0.5)
+      release << true
+      worker.join(5)
+      expect(stopped).not_to be_nil
+      expect(context.pending_count).to eq(2)
+      context.close
+      expect(context.closed?).to be(true)
+    ensure
+      trace&.disable
+      release << true if release
+      worker&.kill
+      worker&.join(5)
+    end
+
+    it "applies a known acceptance when cancellation lands before its queue mask" do
+      sent = []
+      checks = 0
+      response = Object.new
+      response.define_singleton_method(:success?) { checks += 1; true }
+      context = lone_publish_context(recording_publisher(sent, [response]))
+      source = Context.instance_method(:publish_with_switchbacks).source_location.first
+      line = File.readlines(source).index { |l| l.strip == "Thread.handle_interrupt(DEFER_INTERRUPTS) do" && l.start_with?("          ") && !l.start_with?("            ") } + 1
+      stop = Class.new(StandardError)
+      trace = TracePoint.new(:line) do |tp|
+        next unless tp.path == source && tp.lineno == line
+
+        trace.disable
+        raise stop
+      end
+      trace.enable
+      expect { context.publish }.to raise_error(stop)
+      trace.disable
+      expect([checks, context.pending_count]).to eq([1, 0])
+      context.publish
+      expect(sent.length).to eq(1)
+    ensure
+      trace&.disable
+    end
+
+    it "keeps the caller's deferred mask during response inspection" do
+      observed = []
+      me = Thread.current
+      stop = Class.new(StandardError)
+      response = Object.new
+      # The interrupt posted during inspection is delivered only once the caller's mask ends.
+      response.define_singleton_method(:success?) do
+        Thread.new { me.raise(stop.new) }.join
+        observed << :inspected
+        true
+      end
+      sent = []
+      context = lone_publish_context(recording_publisher(sent, [response]))
+      expect do
+        Thread.handle_interrupt(stop => :never) do
+          context.publish
+          observed << :published
+        end
+      end.to raise_error(stop)
+      expect(observed).to eq(%i[inspected published])
+      expect(context.pending_count).to eq(0)
+    end
+
+    [false, true].each do |accepted|
+      [false, true].each do |split|
+        it "finalizes by the applied delivery verdict (accepted: #{accepted}, split: #{split})" do
+          sent = []
+          checks = 0
+          response = Object.new
+          response.define_singleton_method(:success?) do
+            checks += 1
+            checks == 1 ? accepted : !accepted
+          end
+          response.define_singleton_method(:status) { 503 }
+          responses = split ? [OpenStruct.new(success?: true), response] : [response]
+          context = split ? split_publish_context(recording_publisher(sent, responses)) :
+            lone_publish_context(recording_publisher(sent, responses))
+          if accepted
+            expect { context.finalize }.not_to raise_error
+            expect([context.closed?, context.pending_count]).to eq([true, 0])
+          else
+            expect { context.finalize }.to raise_error(StandardError, /503/)
+            expect([context.closed?, context.pending_count]).to eq([false, split ? 1 : 2])
+          end
+          expect(checks).to eq(1)
+          expect(sent.length).to eq(split ? 2 : 1)
+          unless accepted
+            context.finalize
+            expect(context.closed?).to be(true)
+          end
+        end
+      end
+
+      it "returns the raw publisher response (accepted: #{accepted})" do
+        response = OpenStruct.new(success?: accepted, status: 503)
+        context = lone_publish_context(recording_publisher([], [response]))
+        expect(context.publish).to equal(response)
+      end
+    end
+
+    %i[set_at name value].each do |field|
+      it "isolates a retained publisher attribute's #{field} from future periods" do
+        bodies = []
+        retained = nil
+        publisher = json_publisher(bodies)
+        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+          result = original.call(c, event)
+          retained ||= event.attributes.first
+          result
+        end
+        context = create_context([switchback], attributes: {}, publisher: publisher)
+        clock.now = ANCHOR + 10
+        context.set_attribute("city", +"Lisboa")
+        clock.now += 1
+        context.set_attribute("city", +"Faro")
+        context.treatment("exp_sb")
+        context.publish
+        case field
+        when :set_at then retained.set_at += 2 * HOUR
+        when :name then retained.name = "town"
+        when :value then retained.value = "Porto"
+        end
+        clock.now = ANCHOR + 3 * HOUR + 10
+        expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
+        context.publish
+        expect(bodies.last["attributes"]).to eq(bodies.first["attributes"])
+        expect(credited_clusters(bodies)).to eq(%w[Faro Faro])
+      end
+    end
+
+    # The same when the publish itself first keeps the superseded record: two writes in the
+    # exposure's millisecond after its read supersede the served value only in the batch.
+    it "isolates a batch row whose superseded record the publish created" do
+      bodies = []
+      publisher = json_publisher(bodies)
+      edited = false
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        if !edited && event.goals
+          edited = true
+          event.attributes.first.set_at += 2 * HOUR
+        end
+        result
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", +"Faro")
+      context.set_attribute("city", +"Braga")
+      context.track("goal")
+      context.publish
+      expect(edited).to be(true)
+      clock.now = ANCHOR + 4 * HOUR + 10
+      expect(context.treatment("exp_sb")).to eq(draw("Braga", 4, SEED_HI, SEED_LO, 2))
+    end
+
+    # A publisher editing a delivered request's values in place, a current cluster value or a
+    # superseded one, changes neither a later assignment nor a later request's attribution.
+    it "isolates values a publisher edits in place from later periods" do
+      bodies = []
+      publisher = json_publisher(bodies)
+      edited = false
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        unless edited
+          edited = true
+          event.attributes.each { |a| a.value["city"].replace("Porto") if a.value.is_a?(Hash) }
+        end
+        result
+      end
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })],
+                               attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", { "city" => +"Lisboa" })
+      clock.now += 1
+      context.set_attribute("geo", { "city" => +"Faro" })
+      context.treatment("exp_sb")
+      context.publish
+      clock.now = ANCHOR + 3 * HOUR + 10
+      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
+      context.publish
+      credited = bodies.map do |body|
+        exposed_at = body["exposures"].first["exposedAt"]
+        body["attributes"].select { |a| a["setAt"] <= exposed_at }.max_by { |a| a["setAt"] }["value"]["city"]
+      end
+      expect(credited).to eq(%w[Faro Faro])
+    end
+
+    it "copies a historical fallback before checking an exposure earlier than the slot read" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      city = +"Lisboa"
+      context.set_attribute("city", city)
+      clock.now = ANCHOR + 30
+      context.set_attribute("city", +"Faro")
+      context.peek_treatment("exp_sb")
+      clock.now = ANCHOR + 20
+      expect(context.treatment("exp_sb")).to eq(draw("Faro", 0, SEED_HI, SEED_LO, 2))
+      context.set_attribute("city", +"Porto")
+      city.replace("Faro")
+      publish_changing_after_check(context, city, "Porto")
+      expect(credited_clusters(bodies)).to eq(["Faro"])
+    end
+
+    it "rechecks the wire name of a superseder whose Ruby text is unchanged" do
+      wire_name = Class.new(String) do
+        attr_accessor :published_name
+
+        def to_json(*args)
+          (published_name || "city").to_json(*args)
+        end
+      end
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      city = +"Lisboa"
+      context.set_attribute("city", city)
+      clock.now += 1
+      name = wire_name.new("city")
+      context.set_attribute(name, +"Faro")
+      context.peek_treatment("exp_sb")
+      name.published_name = "town"
+      clock.now += HOUR
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 1, SEED_HI, SEED_LO, 2))
+      city.replace("Porto")
+      context.publish
+      expect(credited_clusters(bodies)).to eq(["Lisboa"])
+    end
+
+    # The depth [root].to_json would give the value at each path; the request nests it deeper.
+    { "city" => 1, "geo/city" => 2, "geo/0/city" => 3 }.each do |path, shallow_depth|
+      it "uses the request JSON depth for a String subclass at #{path}" do
+        depth_sensitive = Class.new(String) do
+          define_method(:to_json) do |state = nil|
+            (state && state.depth == shallow_depth ? "Lisboa" : "Faro").to_json(state)
+          end
+        end
+        value = depth_sensitive.new("Lisboa")
+        root = path == "city" ? value : path == "geo/city" ? { "city" => value } : [{ "city" => value }]
+        bodies = []
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => path },
+                                             switchbackClusterValues: ["Lisboa"])],
+                                 attributes: { path.split("/").first => root }, publisher: json_publisher(bodies))
+        context.treatment("exp_sb")
+        expect(context.pending_count).to eq(0)
+        admitted = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => path },
+                                              switchbackClusterValues: ["Faro"])],
+                                  attributes: { path.split("/").first => root }, publisher: json_publisher(bodies))
+        expect(admitted.treatment("exp_sb")).to eq(draw("Faro", 0, SEED_HI, SEED_LO, 2))
+        admitted.publish
+        expect(bodies.last["exposures"].first["eligible"]).to be(true)
+      end
+    end
+
+    it "uses the request JSON depth for a String subclass attribute name" do
+      depth_name = Class.new(String) do
+        def to_json(state = nil)
+          (state && state.depth == 1 ? "town" : "city").to_json(state)
+        end
+      end
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      context.set_attribute(depth_name.new("town"), "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.publish
+      expect(credited_clusters(bodies)).to eq(["Lisboa"])
+    end
+
+    # A publish gets fresh attribute rows, but deep-copies only the values its batch can select: the
+    # value copies per period stay the same however much history the context holds.
+    it "deep-copies a bounded number of values per publish as the history grows" do
+      context = create_context([switchback], attributes: {})
+      copies = 0
+      allow(context).to receive(:copy_attribute_value).and_wrap_original do |original, *args|
+        copies += 1 if args.length == 1
+        original.call(*args)
+      end
+      clock.now = ANCHOR + 10
+      measure = lambda do |periods|
+        before = copies
+        periods.times do |i|
+          context.set_attribute("city", +"city#{i % 4}")
+          context.treatment("exp_sb")
+          context.publish
+          clock.now += HOUR
+        end
+        copies - before
+      end
+      measure.call(50)
+      expect(measure.call(50)).to eq(measure.call(50))
     end
 
     # Declared with the other ivars: added lazily by a context's first switchback publish, it would

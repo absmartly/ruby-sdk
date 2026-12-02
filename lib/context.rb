@@ -636,9 +636,9 @@ class Context
         SEAL_FLUSH_PASSES.times do |pass|
           # close drops a batch the collector rejected, as in v1.3.0, but only
           # that batch; anything queued meanwhile is still sent or kept.
-          result = flush(sealing: true, drop_rejected: close)
+          result, failed = flush(sealing: true, drop_rejected: close)
           last_pass = pass == SEAL_FLUSH_PASSES - 1
-          raise_publish_failure(result) if !close && publish_failed?(result)
+          raise_publish_failure(result) if !close && failed
 
           sealed = @queue_mutex.synchronize do
             next :done if @closed
@@ -673,6 +673,8 @@ class Context
 
     # sealing: this flush is a seal's own pass, so it neither starts another
     # seal nor claims a deferred one. Any other publish (on any thread) may.
+    # A seal's pass returns [response, rejected] for a delivered batch, the
+    # verdict already applied to the queue, so the response is not asked again.
     def flush(sealing: false, drop_rejected: false)
       dropped, failure = @failed ? @ready_mutex.synchronize { drop_if_failed(sealing) } : [false, nil]
       return failure if dropped
@@ -737,15 +739,15 @@ class Context
             # Each request was logged as it was delivered and dequeued by the
             # helper; an empty batch (nothing but dropped exposures) too.
             Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
-            response
+            sealing ? [response, false] : response
           elsif !switchback_exposures.nil?
             # Rejected, already classified (once) by the helper; its events stay queued.
             log_publish_failure(response)
-            response
+            sealing ? [response, true] : response
           elsif publish_failed?(response)
             log_publish_failure(response)
             remove_published(sent) if drop_rejected
-            response
+            sealing ? [response, true] : response
           else
             log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
             remove_published(sent)
@@ -755,7 +757,7 @@ class Context
             # Assigned under the mask, so an interrupt can't land between
             # clearing the request and recording that this publish holds it.
             Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
-            response
+            sealing ? [response, false] : response
           end
         end
 
@@ -802,12 +804,10 @@ class Context
       end
     end
 
-    # Removes the events of the delivered (or, for close, dropped) requests
-    # of a partly done switchback publish, given as each request's queued
-    # events; the rest stay queued for the next attempt.
+    # Removes one delivered (or, for close, dropped) request's queued events;
+    # the rest stay queued for the next attempt.
     def remove_delivered((exposures, _, achievements, _), members)
-      sent = Set.new.compare_by_identity
-      members.each { |events| sent.merge(events) }
+      sent = Set.new.compare_by_identity.merge(members)
       @queue_mutex.synchronize do
         @exposures.reject! { |e| sent.include?(e) } if @exposures.equal?(exposures)
         @achievements.reject! { |g| sent.include?(g) } if @achievements.equal?(achievements)
@@ -895,9 +895,9 @@ class Context
         end
 
         served_units, served = payload
-        # Copies, so a publisher that changes a value in place can't change
-        # the slot's cached cluster (or what a retry is credited to).
-        events << publish_event(published_at, served_units, copy_attributes(served), [exposure], [])
+        # served_payload built fresh rows with copied values, so a publisher
+        # changing them can't change the slot's cluster or a retry.
+        events << publish_event(published_at, served_units, served, [exposure], [])
         members << [exposure]
       end
       # Each dropped exposure is dequeued by identity (masked) just before its
@@ -905,58 +905,54 @@ class Context
       # queued to be logged again, and the drops not yet logged stay queued
       # for the next publish to report.
       unattributable&.each do |exposure|
-        Thread.handle_interrupt(Object => :never) { remove_delivered(sent, [[exposure]]) }
+        Thread.handle_interrupt(Object => :never) { remove_delivered(sent, [exposure]) }
         log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
       end
       # Nothing else to send; the dropped exposures are already dequeued.
       return [nil, nil] if events.empty?
 
-      # The response of request `current` while it is not yet classified. It
-      # is assigned in the same statement as the call, so an interrupt between
-      # the publisher's return and the classification still leaves it for the
-      # ensure; the network call itself keeps the caller's interrupt mask.
-      unrecorded = NO_RESPONSE
-      current = nil
-      begin
-        events.each_with_index do |event, i|
-          current = i
+      events.each_with_index do |event, i|
+        response = NO_RESPONSE
+        failed = NO_RESPONSE
+        inspecting = false
+        recorded = false
+        begin
           begin
-            unrecorded = response = @event_handler.publish(self, event)
+            response = @event_handler.publish(self, event)
           rescue StandardError => e
             log_error(e)
             raise
           end
-          # Classified once, and an accepted (or, for close, rejected) request
-          # dequeued by identity in the same masked step, before any callback
-          # runs. A check that raises leaves the request queued: unclassified,
-          # not rejected, and not checked again.
-          failed = Thread.handle_interrupt(DEFER_INTERRUPTS) do
-            unrecorded = NO_RESPONSE
-            rejected = publish_failed?(response)
-            remove_delivered(sent, [members[i]]) if !rejected || drop_rejected
-            rejected
-          end
-          return [event, response] if failed && !drop_rejected
-
-          if failed
-            log_publish_failure(response)
-          else
-            log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
-          end
-        end
-        [nil, response]
-      ensure
-        # A cancellation (Timeout, Thread#kill) that lands after a response
-        # arrived and before it was classified still dequeues an accepted (or,
-        # for close, rejected) request; a check that raises keeps it queued.
-        unless unrecorded.equal?(NO_RESPONSE)
+          # Predicates run under the caller's mask. Once inspection starts, a
+          # raise leaves this request unclassified, not checked a second time.
+          inspecting = true
+          failed = publish_failed?(response)
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
-            if !publish_failed?(unrecorded) || drop_rejected
-              remove_delivered(sent, [members[current]])
+            remove_delivered(sent, members[i]) if !failed || drop_rejected
+            recorded = true
+          end
+        ensure
+          # A response received before cancellation still gets inspected, but
+          # never under the queue mask. A known verdict is applied even when
+          # cancellation lands between inspection and the queue transition.
+          unless response.equal?(NO_RESPONSE) || inspecting
+            failed = publish_failed?(response)
+          end
+          unless recorded || failed.equal?(NO_RESPONSE)
+            Thread.handle_interrupt(DEFER_INTERRUPTS) do
+              remove_delivered(sent, members[i]) if !failed || drop_rejected
             end
           end
         end
+        return [event, response] if failed && !drop_rejected
+
+        if failed
+          log_publish_failure(response)
+        else
+          log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+        end
       end
+      [nil, response]
     end
 
     # The attributes for a batch holding switchback exposures, with the value
@@ -971,34 +967,39 @@ class Context
         (roots ||= Set.new).merge(source_roots)
         since = exposure.exposed_at if since.nil? || exposure.exposed_at < since
       end
-      roots.nil? ? @attributes.dup : attributes_copying(roots, since)
+      roots.nil? ? @attributes.dup : attributes_copying(roots, since, outbound: true)
     end
 
-    # The attributes, with the value of each one named in roots copied. With
-    # since, only the values a lookup at or after since can select are copied
-    # (for each root the latest set at or before since, and any set after it);
-    # an older value of a root can't be selected, so its attribute is kept as
-    # is (its name copied) and reused by later calls. A long-running context
-    # therefore does not copy its whole history on each new period or publish.
-    def attributes_copying(roots, since = nil)
-      kept = since.nil? ? nil : (@superseded_attributes ||= {}.compare_by_identity)
+    # The attributes, with the value of each one named in roots copied. Only
+    # the values a lookup at or after since can select are copied (for each
+    # root the latest set at or before since, and any set after it); an older
+    # value of a root can't be selected, so its attribute is kept as is (its
+    # name copied) and reused by later calls. A long-running context therefore
+    # does not copy its whole history on each new period or publish. An
+    # outbound snapshot gets a fresh row for each reused record, so a
+    # publisher editing its request can't change the SDK's kept history. The
+    # row's value is the caller's own, as an ordinary publish sends it.
+    def attributes_copying(roots, since, outbound: false)
+      kept = (@superseded_attributes ||= {}.compare_by_identity)
       superseded = false
       latest = nil
       copies = @attributes.map do |attribute|
-        # Reused only while it and the write that superseded it keep their
-        # names, and for a lookup no earlier than that write, so a clock
-        # rewound before it (or a rename in place) gets a copy again.
-        reused, superseder, superseder_name = kept&.[](attribute)
+        # Reused only while it keeps its name, the write that superseded it
+        # keeps the cluster name it is published under (a String subclass's
+        # JSON may change it without changing its text), and for a lookup no
+        # earlier than that write, so a clock rewound before it (or a rename
+        # in place) gets a copy again.
+        reused, superseder, superseder_root = kept[attribute]
         if !reused.nil? && since >= superseder.set_at && same_name?(reused.name, attribute.name) &&
-           same_name?(superseder_name, superseder.name)
-          next reused
+           superseder_root == cluster_name(superseder.name)
+          next outbound ? Attribute.new(reused.name, reused.value, reused.set_at) : reused
         end
 
         name = copy_attribute_name(attribute.name)
         # Classified by the copied name, the one that is published.
         root = cluster_name(name)
         if roots.include?(root)
-          unless kept.nil? || attribute.set_at > since
+          unless attribute.set_at > since
             previous = (latest ||= {})[root]
             superseded ||= !previous.nil?
             latest[root] = attribute if previous.nil? || attribute.set_at >= previous.set_at
@@ -1021,11 +1022,14 @@ class Context
         copy = copies[i]
         next if copy.equal?(attribute) || kept[attribute]&.first.equal?(copy)
 
-        selected = latest[cluster_name(copy.name)]
+        root = cluster_name(copy.name)
+        selected = latest[root]
         next if selected.nil? || selected.equal?(attribute)
 
-        copies[i] = Attribute.new(copy.name, attribute.value, attribute.set_at)
-        kept[attribute] = [copies[i], selected, copy_attribute_name(selected.name)].freeze
+        # root is selected's cluster name; frozen, so the record keeps it.
+        cached = Attribute.new(copy.name, attribute.value, attribute.set_at)
+        kept[attribute] = [cached, selected, root.frozen? ? root : root.dup.freeze].freeze
+        copies[i] = outbound ? Attribute.new(cached.name, cached.value, cached.set_at) : cached
       end
       copies
     end
@@ -1043,12 +1047,6 @@ class Context
       return copy.equal?(name) unless name.is_a?(String)
 
       copy.equal?(name) || (copy.is_a?(String) && SAME_TEXT.bind_call(copy, name))
-    end
-
-    # Attribute copies with their values copied, for a request a publisher
-    # may change.
-    def copy_attributes(attributes)
-      attributes.map { |a| Attribute.new(a.name, copy_attribute_value(a.value), a.set_at) }
     end
 
     def log_publish_failure(response)
@@ -1084,12 +1082,15 @@ class Context
       separate
     end
 
-    # The units and the attributes set by the slot's read. Should a clock
-    # rewind leave the attributes the read selected after exposedAt, those are
-    # sent stamped at exposedAt instead.
+    # The units and the attributes set by the slot's read, as fresh rows with
+    # their values copied before they are checked, so a value the read kept
+    # uncopied (one a later write superseded, which a rewound exposure can
+    # still select) is sent as checked. Should a clock rewind leave the
+    # attributes the read selected after exposedAt, those are sent stamped at
+    # exposedAt instead.
     def served_payload(assignment, exposed_at)
       units = assignment.serving_units
-      read = assignment.serving_attributes
+      read = assignment.serving_attributes.map { |a| Attribute.new(a.name, copy_attribute_value(a.value), a.set_at) }
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
@@ -1099,12 +1100,9 @@ class Context
       # cluster-source attributes only those the read selected stay, stamped no
       # later than exposedAt, so a later value of the same name can't win.
       roots = assignment.switchback_entry.switchback.source_roots
-      clamped = read.filter_map do |a|
-        if selected.include?(a)
-          a.set_at > exposed_at ? Attribute.new(a.name, a.value, exposed_at) : a
-        elsif !roots.include?(cluster_name(a.name))
-          a
-        end
+      clamped = read.select do |a|
+        a.set_at = exposed_at if selected.include?(a) && a.set_at > exposed_at
+        selected.include?(a) || !roots.include?(cluster_name(a.name))
       end
       served_at?(assignment, exposed_at, units, clamped) ? [units, clamped] : nil
     end
@@ -2165,9 +2163,6 @@ class Context
       end
     end
 
-    # The attributes set so far, with the value of each cluster source copied,
-    # so a caller that later changes the object it set can't change the
-    # cluster the slot served or the body its exposure is published with.
     # The attributes set so far, with the value of each cluster source a
     # lookup at or after now can select copied, so a caller that later
     # changes the object it set can't change the cluster the slot served or
@@ -2212,7 +2207,7 @@ class Context
         SYMBOL_NAME ? name.name : name.to_s
       elsif name.is_a?(String)
         # A subclass is published as its JSON.
-        published = JSON.parse([name].to_json)[0]
+        published = Absmartly::Switchback.attribute_json(name, :name)
         return nil unless published.is_a?(String)
 
         published

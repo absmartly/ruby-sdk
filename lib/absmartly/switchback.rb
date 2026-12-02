@@ -8,6 +8,12 @@ module Absmartly
   # internal/Switchback*.java), which ports the Collector. Internal: nothing
   # here is public API.
   module Switchback
+    # The default request writes attribute fields inside attributes' row hashes.
+    # Resolve custom JSON at that same depth, including nested values.
+    def self.attribute_json(value, field = :value)
+      JSON.parse({ attributes: [{ field => value }] }.to_json)["attributes"][0][field.to_s]
+    end
+
     # Balanced-block switchback assignment. Port of the platform's
     # SwitchbackAssignment (murmur3_32, seed 0):
     #   key       = utf8(cluster_unit + "\u001f" + cycle_index)
@@ -184,7 +190,7 @@ module Absmartly
       private
         # The value's JSON encoding decoded back, or UNPUBLISHABLE when it has none.
         def json_value(value)
-          JSON.parse([value].to_json)[0]
+          Switchback.attribute_json(value)
         rescue StandardError
           UNPUBLISHABLE
         end
@@ -199,7 +205,7 @@ module Absmartly
             return text.valid_encoding? ? text : nil
           end
 
-          JSON.parse([value].to_json)[0]
+          Switchback.attribute_json(value)
         rescue StandardError
           nil
         end
