@@ -2475,6 +2475,9 @@ class Context
       @exposing = {}.compare_by_identity
       @exposure_condvar = ConditionVariable.new
       @switchbacks = nil
+      # Declared here so every context has the same shape (an ivar added on a
+      # first switchback publish would slow the reads of that context).
+      @superseded_attributes = nil
       @switchback_reader = nil
       @switchback_readers = {}.compare_by_identity
       @switchback_guard = Mutex.new
