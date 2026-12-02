@@ -1338,5 +1338,57 @@ module ContextSwitchbackReviewSpec
       expect(sent.length).to eq(1)
       expect(context.pending_count).to eq(0)
     end
+
+    it "queues a switchback exposure with its attribution when the read is cancelled" do
+      sent = []
+      context = create_context([switchback], publisher: recording_attributes_publisher(sent))
+      clock.now = ANCHOR + 10
+      stop = Class.new(StandardError)
+      me = Thread.current
+      allow(context).to receive(:enqueue_exposure).and_wrap_original do |original, *args|
+        exposure = original.call(*args)
+        # Posted from another thread, so it arrives asynchronously, as Timeout's does.
+        Thread.new { me.raise(stop.new) }.join
+        exposure
+      end
+      expect { context.treatment("exp_sb") }.to raise_error(stop)
+      context.set_attribute("city", "Faro")
+      context.publish
+      exposed = sent.find { |exposures, _| exposures == ["exp_sb"] }
+      expect(exposed&.last).to eq(["Lisboa"])
+    end
+
+    it "keeps a close request queued when its response can't be classified" do
+      sent = []
+      bad = Object.new
+      bad.define_singleton_method(:success?) { raise ArgumentError, "bad response" }
+      context = lone_publish_context(recording_publisher(sent, [bad]))
+      expect { context.close }.to raise_error(ArgumentError)
+      expect(context.pending_count).to eq(2)
+      context.close
+      expect(context.closed?).to be(true)
+      expect(sent).to eq([[["exp_sb"], ["goal"]], [["exp_sb"], ["goal"]]])
+    end
+
+    it "keeps an unclassified split close request queued and the accepted one dequeued" do
+      sent = []
+      bad = Object.new
+      bad.define_singleton_method(:success?) { raise ArgumentError, "bad response" }
+      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true), bad]))
+      expect { context.close }.to raise_error(ArgumentError)
+      expect(context.pending_count).to eq(1)
+      context.close
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(%w[exp_sb exp_sb])
+    end
+
+    def recording_attributes_publisher(sent)
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        sent << [event.exposures&.map(&:name), event.attributes&.select { |a| a.name.to_s == "city" }&.map(&:value)]
+        OpenStruct.new(success?: true)
+      end
+      publisher
+    end
   end
 end

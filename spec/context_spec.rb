@@ -443,6 +443,10 @@ RSpec.describe Context do
     %w[exp_test_ab exp_test_abc exp_test_fullon].each do |name|
       expect(numeric.treatment(name)).to eq(string.treatment(name))
     end
+    # 7.25 lands in other variants under Float#to_s ("7.25"), so these also pin ordinary assignment.
+    expect(%w[exp_test_ab exp_test_abc].map { |name| make.call(7.25).treatment(name) }).to eq([1, 2])
+    expect(%w[exp_test_ab exp_test_abc].map { |name| make.call("7").treatment(name) }).to eq([1, 2])
+    expect(%w[exp_test_ab exp_test_abc].map { |name| make.call("7.25").treatment(name) }).to eq([0, 1])
     expect(VariantAssigner.new(125.0).key).to eq(VariantAssigner.new("125").key)
     expect(VariantAssigner.new(125.75).key).to eq(VariantAssigner.new("126").key)
     expect(VariantAssigner.new(125).key).to eq(VariantAssigner.new("125").key)

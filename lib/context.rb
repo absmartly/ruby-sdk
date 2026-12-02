@@ -563,8 +563,12 @@ class Context
             if assignment.switchback
               # A switchback the Collector records nothing for exposes nothing.
               unless assignment.switchback_silent
-                exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
-                (@switchbacks.exposures ||= {}.compare_by_identity)[exposure] = assignment
+                # Queued with its attribution in one step, so a cancellation
+                # can't leave the exposure to be credited to a later cluster.
+                Thread.handle_interrupt(DEFER_INTERRUPTS) do
+                  exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
+                  (@switchbacks.exposures ||= {}.compare_by_identity)[exposure] = assignment
+                end
               end
             elsif !assignment.suppressed || assignment.overridden || assignment.rule_override
               exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
@@ -962,7 +966,9 @@ class Context
         # already.
         unless complete
           Thread.handle_interrupt(Object => :never) do
-            if !unrecorded.equal?(NO_RESPONSE) && (drop_rejected || !publish_failed?(unrecorded))
+            # Classified before close's drop applies, so a response that raises
+            # from its predicates stays queued rather than counting as rejected.
+            if !unrecorded.equal?(NO_RESPONSE) && (!publish_failed?(unrecorded) || drop_rejected)
               done << members[current]
             end
           ensure
@@ -1060,7 +1066,7 @@ class Context
       # Attributes that are not cluster sources are kept as they are. Of the
       # cluster-source attributes only those the read selected stay, stamped no
       # later than exposedAt, so a later value of the same name can't win.
-      roots = assignment.switchback_entry.switchback.source_paths.map(&:root_key)
+      roots = assignment.switchback_entry.switchback.source_roots
       clamped = read.filter_map do |a|
         if selected.include?(a)
           a.set_at > exposed_at ? Attribute.new(a.name, a.value, exposed_at) : a
