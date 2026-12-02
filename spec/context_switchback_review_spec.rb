@@ -2300,6 +2300,23 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    it "isolates in-place edits to array elements across publishes" do
+      received = []
+      publisher = row_editing_publisher do |rows|
+        tags = rows.find { |row| row.name == "tags" }.value
+        received << tags.map(&:dup)
+        tags.first.replace("changed")
+      end
+      context = create_context([switchback], publisher: publisher)
+      context.set_attribute("tags", [+"original"])
+      %w[first second].each do |goal|
+        context.track(goal)
+        context.publish
+        expect(context.get_attribute("tags")).to eq(["original"])
+      end
+      expect(received).to eq([["original"], ["original"]])
+    end
+
     # Without switchbacks, a publish passes the context's rows as 1.4.0 did.
     it "passes the context's own rows when no switchback is served" do
       seen = nil
