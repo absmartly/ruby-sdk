@@ -57,6 +57,9 @@ class Context
   NO_RESPONSE = Object.new.freeze
   # The clock guard's interrupt mask, frozen so it is not allocated per read.
   DEFER_INTERRUPTS = { Object => :never }.freeze
+  # A character String#strip may remove at either end (a leading NUL only on
+  # some Rubies, so it is always left to strip).
+  EDGE_WHITESPACE = /\A[\0\t\n\v\f\r ]|[\0\t\n\v\f\r ]\z/.freeze
   # Symbol#name (Ruby 3.0+) returns a cached frozen String; to_s allocates.
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
@@ -64,7 +67,7 @@ class Context
   private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
-                   :DEFER_INTERRUPTS, :SYMBOL_NAME, :SAME_TEXT
+                   :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
 
   attr_reader :pending_count
 
@@ -982,14 +985,18 @@ class Context
       superseded = false
       latest = nil
       copies = @attributes.map do |attribute|
-        # Reused only for a lookup no earlier than the write that superseded
-        # it, so a clock rewound before that write still gets a copy.
-        reused, from = kept&.[](attribute)
-        next reused if !reused.nil? && since >= from && same_name?(reused.name, attribute.name)
+        # Reused only while it and the write that superseded it keep their
+        # names, and for a lookup no earlier than that write, so a clock
+        # rewound before it (or a rename in place) gets a copy again.
+        reused, superseder, superseder_name = kept&.[](attribute)
+        if !reused.nil? && since >= superseder.set_at && same_name?(reused.name, attribute.name) &&
+           same_name?(superseder_name, superseder.name)
+          next reused
+        end
 
         name = copy_attribute_name(attribute.name)
         # Classified by the copied name, the one that is published.
-        root = name.equal?(attribute.name) ? attribute_root(attribute) : cluster_name(name)
+        root = cluster_name(name)
         if roots.include?(root)
           unless kept.nil? || attribute.set_at > since
             previous = (latest ||= {})[root]
@@ -1018,7 +1025,7 @@ class Context
         next if selected.nil? || selected.equal?(attribute)
 
         copies[i] = Attribute.new(copy.name, attribute.value, attribute.set_at)
-        kept[attribute] = [copies[i], selected.set_at].freeze
+        kept[attribute] = [copies[i], selected, copy_attribute_name(selected.name)].freeze
       end
       copies
     end
@@ -2195,18 +2202,6 @@ class Context
       copies[value] = value
     end
 
-    # cluster_name of an attribute's name, computed once per attribute, so a
-    # long-running context's lookups do not redo it over the whole history on
-    # each new period. A name that can change (a caller's mutable String) is
-    # classified each time.
-    def attribute_root(attribute)
-      name = attribute.name
-      return cluster_name(name) if name.is_a?(String) && !name.frozen?
-
-      roots = (@attribute_roots ||= {}.compare_by_identity)
-      roots.fetch(attribute) { roots[attribute] = cluster_name(name) }
-    end
-
     # An attribute name as the published JSON writes it (UTF-8 text, so a
     # UTF-16 "city" is the Collector's "city"), trimmed. Names that have no
     # UTF-8 form never match a cluster path.
@@ -2234,11 +2229,13 @@ class Context
           text
         end
       end
-      text.strip
-    rescue EncodingError, ArgumentError, JSON::JSONError
+      # Stripped only when padded: strip allocates, and a long-running
+      # context classifies its whole attribute history on each new period.
+      text.match?(EDGE_WHITESPACE) ? text.strip : text
+    rescue StandardError
       # Invalid bytes have no JSON text (strip raises EncodingError on them,
-      # or ArgumentError when one leads), so the name matches no path rather
-      # than failing the read.
+      # or ArgumentError when one leads), and a subclass's JSON may raise, so
+      # the name matches no path rather than failing the read.
       nil
     end
 
@@ -2248,7 +2245,7 @@ class Context
     def latest_attribute(name, now, attributes)
       selected = nil
       attributes.each do |attribute|
-        next unless attribute.set_at <= now && attribute_root(attribute) == name
+        next unless attribute.set_at <= now && cluster_name(attribute.name) == name
         selected = attribute if selected.nil? || attribute.set_at >= selected.set_at
       end
       selected

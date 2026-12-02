@@ -1626,5 +1626,237 @@ module ContextSwitchbackReviewSpec
       snapshot = context.send(:switchback_resolution_for_test, "exp_sb").serving_attributes
       expect(snapshot.find { |a| a.set_at == ANCHOR + 10 }.value).to eq("Lisboa")
     end
+
+    # The cluster each exposure of a batch is credited with, as the Collector picks it: the latest city
+    # at or before exposedAt, and on a tie the last one in the body.
+    def credited_clusters(bodies)
+      bodies.flat_map do |body|
+        (body["exposures"] || []).map do |exposure|
+          cities = body["attributes"].select { |a| a["name"] == "city" && a["setAt"] <= exposure["exposedAt"] }
+          latest = cities.map { |a| a["setAt"] }.max
+          cities.reverse.find { |a| a["setAt"] == latest }&.dig("value")
+        end
+      end
+    end
+
+    def json_publisher(bodies)
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        bodies << JSON.parse(DefaultContextEventSerializer.new.serialize(event))
+        OpenStruct.new(success?: true)
+      end
+      publisher
+    end
+
+    # Changes a value in place once the batch's clusters were checked: a value the batch selects for
+    # an exposure was copied, so the request still carries the checked one.
+    def publish_changing_after_check(context, value, text)
+      checked = false
+      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
+        result = original.call(*args)
+        value.replace(text) unless checked
+        checked = true
+        result
+      end
+      context.publish
+    end
+
+    it "copies the earlier exposure's cluster value in a batch of two periods" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      lisboa = +"Lisboa"
+      context.set_attribute("city", lisboa)
+      context.treatment("exp_sb")
+      clock.now = ANCHOR + HOUR + 10
+      context.set_attribute("city", +"Faro")
+      context.treatment("exp_sb")
+      publish_changing_after_check(context, lisboa, "Porto")
+      expect(credited_clusters(bodies)).to eq(%w[Lisboa Faro])
+    end
+
+    it "copies the later of two same-millisecond cluster values" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      faro = +"Faro"
+      context.set_attribute("city", faro)
+      context.treatment("exp_sb")
+      publish_changing_after_check(context, faro, "Porto")
+      expect(credited_clusters(bodies)).to eq(["Faro"])
+    end
+
+    it "copies a later exposure's value written after an earlier one superseded a value" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      clock.now += 1
+      context.set_attribute("city", +"Faro")
+      context.treatment("exp_sb")
+      clock.now = ANCHOR + HOUR + 10
+      braga = +"Braga"
+      context.set_attribute("city", braga)
+      context.treatment("exp_sb")
+      publish_changing_after_check(context, braga, "Porto")
+      expect(credited_clusters(bodies)).to eq(%w[Faro Braga])
+    end
+
+    # A value written after the batch's earliest exposure is copied even when an older value of the
+    # same source is superseded: changing it in place after the check reaches no request.
+    it "copies a value written after the earliest exposure in every request of a split batch" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", +"Faro")
+      clock.now = ANCHOR + HOUR + 10
+      braga = +"Braga"
+      context.set_attribute("city", braga)
+      clock.now += 1
+      context.treatment("exp_sb")
+      publish_changing_after_check(context, braga, "Porto")
+      expect(bodies.length).to eq(2)
+      expect(bodies.to_json).not_to include("Porto")
+    end
+
+    # A kept (superseded) value is reused only while the write that superseded it keeps its name: once
+    # that name is renamed in place, the older value is selected again, and copied.
+    it "copies a superseded value again once the write that superseded it is renamed" do
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      lisboa = +"Lisboa"
+      context.set_attribute("city", lisboa)
+      clock.now += 1
+      faro_name = +"city"
+      context.set_attribute(faro_name, +"Faro")
+      clock.now = ANCHOR + HOUR + 10
+      context.peek_treatment("exp_sb")
+      faro_name.replace("town")
+      clock.now = ANCHOR + 2 * HOUR + 10
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 2, SEED_HI, SEED_LO, 2))
+      lisboa.replace("Porto")
+      context.publish
+      expect(credited_clusters(bodies)).to eq(["Lisboa"])
+    end
+
+    # A switchback rejection is classified once, by the publish that received it: a response that
+    # reports rejected and then accepted keeps its batch queued and logs an error, not a publish.
+    it "classifies a switchback response once" do
+      sent = []
+      flipping = Object.new
+      checks = 0
+      flipping.define_singleton_method(:success?) do
+        checks += 1
+        checks > 1
+      end
+      flipping.define_singleton_method(:status) { 503 }
+      events = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |type, _data| events << type }
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, attributes: { "city" => "Lisboa" },
+                              provider: provider, publisher: recording_publisher(sent, [flipping]), logger: logger)
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.track("goal")
+      context.publish
+      expect(context.pending_count).to eq(2)
+      expect(events).to include(ContextEventLogger::EVENT_TYPE::ERROR)
+      expect(events).not_to include(ContextEventLogger::EVENT_TYPE::PUBLISH)
+    end
+
+    # Raised at a request's classification, before its mask: the ensure classifies that request
+    # (not an earlier one) and close's drop never applies to a response that raises.
+    def raise_at_classification(hit)
+      source = Context.instance_method(:publish_with_switchbacks).source_location.first
+      line = File.readlines(source).index { |l| l.strip == "failed = Thread.handle_interrupt(DEFER_INTERRUPTS) do" } + 1
+      stop = Class.new(StandardError)
+      hits = 0
+      trace = TracePoint.new(:line) do |tp|
+        next unless tp.path == source && tp.lineno == line
+
+        hits += 1
+        next unless hits == hit
+
+        trace.disable
+        raise stop
+      end
+      [trace, stop]
+    end
+
+    it "classifies the second request when an interrupt lands before its mask" do
+      sent = []
+      context = split_publish_context(recording_publisher(sent))
+      trace, stop = raise_at_classification(2)
+      trace.enable
+      expect { context.publish }.to raise_error(stop)
+      trace.disable
+      context.publish
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "keeps a close request queued when interrupted before its mask with a response that raises" do
+      sent = []
+      bad = Object.new
+      bad.define_singleton_method(:success?) { raise IOError, "unreadable response" }
+      context = lone_publish_context(recording_publisher(sent, [bad]))
+      trace, = raise_at_classification(1)
+      trace.enable
+      # The ensure's own check of the response raises in place of the interrupt.
+      expect { context.close }.to raise_error(IOError)
+      trace.disable
+      expect(context.pending_count).to eq(2)
+      context.close
+      expect([context.closed?, sent.length]).to eq([true, 2])
+    end
+
+    # A String subclass name whose JSON raises matches no cluster source, without failing the read.
+    it "ignores a String subclass attribute name whose JSON raises" do
+      unpublishable = Class.new(String) do
+        def to_json(*)
+          raise IOError, "no JSON"
+        end
+      end
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute(unpublishable.new("city"), "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(0)
+      expect(context.pending_count).to eq(0)
+    end
+
+    # The snapshots a long-running context takes are not retained beyond its periods' slots.
+    it "retains no per-period snapshot state" do
+      # A publisher that keeps no event, so only the context can retain attributes.
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) { |_c, _e| OpenStruct.new(success?: true) }
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      count = lambda do
+        ObjectSpace.each_object(Attribute).count
+      end
+      20.times do |i|
+        context.set_attribute("city", +"city#{i % 4}")
+        context.treatment("exp_sb")
+        context.publish
+        clock.now += HOUR
+      end
+      GC.start
+      before = count.call
+      200.times do |i|
+        context.set_attribute("city", +"city#{i % 4}")
+        context.treatment("exp_sb")
+        context.publish
+        clock.now += HOUR
+      end
+      GC.start
+      # Each period adds its one write and the kept attribute for the value it supersedes; no
+      # snapshot copy is retained beyond that.
+      expect(count.call - before).to be <= 2 * 200 + 20
+    end
   end
 end
