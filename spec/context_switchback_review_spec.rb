@@ -66,6 +66,24 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
+    [0, -HOUR].each do |offset|
+      it "does not reuse a slot from an interrupted installation after refresh (offset: #{offset})" do
+        experiment = switchback(fullOnVariant: 1)
+        context = create_context([experiment], attributes: { "city" => "Faro" })
+        clock.now = ANCHOR + offset
+        cancelled = Class.new(StandardError)
+        allow(context).to receive(:retain_switchback_period).and_wrap_original do |original, *args|
+          Thread.current.raise(cancelled)
+          original.call(*args)
+        end
+        expect { context.treatment("exp_sb") }.to raise_error(cancelled)
+        allow(context).to receive(:retain_switchback_period).and_call_original
+        refresh_to(context, [experiment.merge(switchbackClusterValues: ["Lisboa"])])
+        expect(context.treatment("exp_sb")).to eq(0)
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
     it "rechecks the wire name of the superseded row before reusing it for another experiment" do
       wire_name = Class.new(String) do
         attr_accessor :published_name

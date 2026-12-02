@@ -2327,8 +2327,10 @@ class Context
       end
 
       assignment.switchback_key = cache_key
-      @assignment_cache[cache_key] = assignment
-      retain_switchback_period(name, entry, period)
+      Thread.handle_interrupt(DEFER_INTERRUPTS) do
+        @assignment_cache[cache_key] = assignment
+        retain_switchback_period(name, entry, period)
+      end
       assignment
     end
 
