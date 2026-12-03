@@ -383,6 +383,91 @@ module ContextSwitchbackReviewSpec
       expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_unit"])
     end
 
+    # A caller deadline that interrupts a split request's delivery notification reaches the caller, and
+    # no later request is sent; the first request's known disposition stands.
+    [true, false].each do |accepted|
+      it "stops split dispatch when a delivery notification is cancelled (accepted: #{accepted})" do
+        sent = []
+        logger = Object.new
+        logger.define_singleton_method(:handle_event) do |type, _data|
+          sleep 0.5 if [ContextEventLogger::EVENT_TYPE::PUBLISH, ContextEventLogger::EVENT_TYPE::ERROR].include?(type)
+        end
+        first = OpenStruct.new(success?: accepted, status: 503)
+        context = split_publish_context(recording_publisher(sent, [first]))
+        context.instance_variable_set(:@event_logger, logger)
+        expect { Timeout.timeout(0.05, Timeout::Error) { context.close } }.to raise_error(Timeout::Error)
+        expect(sent.length).to eq(1)
+        expect(context.closed?).to be(false)
+        # close drops a rejected first request, as it keeps an accepted one dequeued.
+        expect(context.pending_count).to eq(1)
+      end
+    end
+
+    # The cluster path's key in a later checked request stays the checked one when another key of the
+    # same Hash can't be copied.
+    it "keeps the checked cluster key when an unrelated key can't be copied" do
+      bad_key = Class.new(String) { define_method(:dup) { raise "no dup" } }
+      bodies = []
+      publisher = json_publisher(bodies)
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        if event.goals
+          event.attributes.each do |a|
+            next unless a.value.is_a?(Hash)
+
+            a.value.each_key { |k| k.replace("other") if k == "city" && !k.frozen? }
+          end
+        end
+        result
+      end
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      region = { Class.new(String).new("city") => +"Lisboa", bad_key.new("unrelated") => 1 }
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.set_attribute("region", { "city" => +"Faro" })
+      context.track("goal")
+      context.publish
+      expect(bodies.length).to eq(2)
+      expect(credited_region_cities(bodies)).to eq(["Lisboa"])
+    end
+
+    # A publisher editing one switchback exposure's unit can't change another request's.
+    it "keeps later switchback exposures' serving unit independent of earlier publisher edits" do
+      units = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        event.exposures&.each do |e|
+          units << e.unit.dup
+          e.unit.replace("changed") unless e.unit.frozen?
+        end
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      clock.now = ANCHOR + HOUR + 10
+      context.set_attribute("city", "Faro")
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Porto")
+      context.publish
+      expect(units).to eq([UNIT_TYPE, UNIT_TYPE])
+    end
+
+    # An unknown name equal to a period slot's internal key can't evict that slot: the switchback still
+    # exposes once in the period.
+    it "keeps a live switchback period slot when an unknown name matching its key is looked up" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      expect(context.pending_count).to eq(1)
+      expect(context.peek_treatment("exp_sb\u001f0")).to eq(0)
+      context.treatment("exp_sb")
+      expect(context.pending_count).to eq(1)
+    end
+
     # An ordinary exposure keeps the name it was read with, as in 1.4.0: a custom publisher may edit it.
     it "lets a publisher edit an ordinary exposure's name, as in 1.4.0" do
       names = []
@@ -437,7 +522,8 @@ module ContextSwitchbackReviewSpec
     end
 
     # A subclass overriding the Hash methods the key copy uses still gets its own keys, with its default:
-    # the copy calls Hash's own each_key, each_pair, default, default_proc and replace.
+    # the copy calls Hash's own each_key, each_pair, replace, clear and store, and never default or
+    # default_proc.
     {
       "each_key" => -> { Class.new(Hash) { define_method(:each_key) { |&_block| [].each } } },
       "each_pair" => -> { Class.new(Hash) { define_method(:each_pair) { |&_block| self } } },

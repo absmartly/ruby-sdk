@@ -33,7 +33,9 @@ class Context
   VARIABLE_WALK_ATTEMPTS = 3
   private_constant :VARIABLE_WALK_ATTEMPTS
   SWITCHBACK = "switchback"
-  SWITCHBACK_KEY_SEPARATOR = "\u001f"
+  # A switchback period slot's cache key: a Struct, so it never equals the
+  # String key of an ordinary (or unknown) experiment name.
+  SwitchbackSlotKey = Struct.new(:name, :period)
   SWITCHBACK_RETAINED_PERIODS = 2
   # The Collector's anchor bounds: hour aligned, in [0, 10000-01-01T00:00:00Z).
   SWITCHBACK_ANCHOR_ALIGNMENT_MS = 3_600_000
@@ -64,7 +66,7 @@ class Context
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
   SAME_TEXT = String.instance_method(:eql?)
-  private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
+  private_constant :SWITCHBACK, :SwitchbackSlotKey, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
                    :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
@@ -962,13 +964,26 @@ class Context
         end
         return [event, response, failure] if failed && !drop_rejected
 
+        # A cancellation (Timeout, Thread#raise) of the delivery notification
+        # reaches the caller before any later request is sent; a logger that
+        # fails is still ignored, as on the ordinary path.
         if failed
-          log_error(failure)
+          notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure.message)
         else
-          log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+          notify_delivery(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
         end
       end
       [nil, response]
+    end
+
+    # log_event for a split publish's per-request notification, with
+    # interrupts deferred while the logger runs: a caller's cancellation
+    # (Timeout, including its Timeout::Error form, or Thread#raise) can't be
+    # swallowed by the logger's own rescue and is delivered as soon as it
+    # returns, before any later request of the split is sent. The logger's
+    # own failures are ignored, as log_event does.
+    def notify_delivery(event, data)
+      Thread.handle_interrupt(DEFER_INTERRUPTS) { log_event(event, data) }
     end
 
     # Publisher-owned snapshots do not share attribute rows or copyable values
@@ -2252,18 +2267,17 @@ class Context
 
     HASH_EACH_KEY = Hash.instance_method(:each_key)
     HASH_EACH_PAIR = Hash.instance_method(:each_pair)
-    HASH_DEFAULT = Hash.instance_method(:default)
-    HASH_DEFAULT_PROC = Hash.instance_method(:default_proc)
-    HASH_SET_DEFAULT = Hash.instance_method(:default=)
-    HASH_SET_DEFAULT_PROC = Hash.instance_method(:default_proc=)
     HASH_REPLACE = Hash.instance_method(:replace)
-    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_DEFAULT, :HASH_DEFAULT_PROC, :HASH_SET_DEFAULT,
-                     :HASH_SET_DEFAULT_PROC, :HASH_REPLACE
+    HASH_CLEAR = Hash.instance_method(:clear)
+    HASH_STORE = Hash.instance_method(:store)
+    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE
 
     # Gives a copied Hash its own mutable String keys, through Hash's own
-    # methods, so a subclass overriding default, each_pair or replace can't
-    # break the copy. If it fails anyway, the copy keeps its copied values
-    # with the keys it had, rather than the caller's Hash being shared.
+    # methods, so a subclass overriding each_key, each_pair, replace or store
+    # can't break the copy. The refill table starts as a native copy of the
+    # Hash, cleared, so it keeps the default, default proc and identity mode.
+    # A key that can't be copied (its dup raises) is kept as it is; the other
+    # keys are still copied, so a checked cluster path keeps its own key.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
@@ -2271,14 +2285,19 @@ class Context
       HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= key.is_a?(String) && !key.frozen? }
       return unless mutable
 
-      fresh = hash.compare_by_identity? ? {}.compare_by_identity : {}
-      HASH_EACH_PAIR.bind_call(hash) { |key, item| fresh[key.is_a?(String) && !key.frozen? ? key.dup : key] = item }
-      default_proc = HASH_DEFAULT_PROC.bind_call(hash)
-      default = HASH_DEFAULT.bind_call(hash)
+      fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
+      HASH_EACH_PAIR.bind_call(hash) { |key, item| HASH_STORE.bind_call(fresh, copy_hash_key(key), item) }
       HASH_REPLACE.bind_call(hash, fresh)
-      default_proc.nil? ? HASH_SET_DEFAULT.bind_call(hash, default) : HASH_SET_DEFAULT_PROC.bind_call(hash, default_proc)
     rescue StandardError
       nil
+    end
+
+    def copy_hash_key(key)
+      return key unless key.is_a?(String) && !key.frozen?
+
+      key.dup
+    rescue StandardError
+      key
     end
 
     # An attribute name as the published JSON writes it (UTF-8 text, so a
@@ -2338,7 +2357,7 @@ class Context
       drop_switchback_epoch(name) if !epoch.nil? && epoch.generation != entry.switchback.generation
 
       period = switchback_period(entry, now)
-      cache_key = period.nil? ? name : "#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"
+      cache_key = period.nil? ? name : SwitchbackSlotKey.new(name, period).freeze
       cached = @assignment_cache[cache_key]
       cached = nil unless cached.nil? || cached.switchback
       return cached if !cached.nil? && switchback_assignment_current?(cached, entry, custom, override)
@@ -2375,7 +2394,8 @@ class Context
       if override.nil?
         resolve_switchback(assignment, entry, serving, custom, period)
       else
-        assignment.unit_type = serving.unit_type || switchback_fallback_unit_type(entry)
+        unit_type = serving.unit_type || switchback_fallback_unit_type(entry)
+        assignment.unit_type = unit_type.is_a?(String) && !unit_type.frozen? ? unit_type.dup.freeze : unit_type
         assignment.overridden = true
         assignment.variant = override
       end
@@ -2407,7 +2427,10 @@ class Context
       assignment.variant = 0
 
       absent = serving.status == Absmartly::Switchback::Serving::ABSENT
-      assignment.unit_type = absent ? switchback_fallback_unit_type(entry) : serving.unit_type
+      unit_type = absent ? switchback_fallback_unit_type(entry) : serving.unit_type
+      # Frozen copy, so a publisher editing one request's exposure unit can't
+      # change another request's (they share the experiment's String).
+      assignment.unit_type = unit_type.is_a?(String) && !unit_type.frozen? ? unit_type.dup.freeze : unit_type
       assignment.assigned = !absent
       if absent || serving.status == Absmartly::Switchback::Serving::INELIGIBLE
         assignment.eligible = false
@@ -2488,7 +2511,7 @@ class Context
       epoch = @switchbacks.epochs[name]
       return if epoch.nil?
 
-      epoch.periods.each { |period| @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}") }
+      epoch.periods.each { |period| @assignment_cache.delete(SwitchbackSlotKey.new(name, period)) }
       @assignment_cache.delete(name)
       # Keep the epoch until every slot is gone so cancellation can be retried.
       @switchbacks.epochs.delete(name)
@@ -2504,7 +2527,7 @@ class Context
       return if epoch.periods.length <= SWITCHBACK_RETAINED_PERIODS
 
       evicted = epoch.periods[0] == period ? epoch.periods[1] : epoch.periods[0]
-      @assignment_cache.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{evicted}")
+      @assignment_cache.delete(SwitchbackSlotKey.new(name, evicted))
       epoch.periods.delete(evicted)
     end
 
@@ -2513,7 +2536,7 @@ class Context
       @assignment_mutex.synchronize do
         entry = experiment(name)
         period = entry.nil? || !entry.switchback ? nil : switchback_period(entry, now_millis)
-        @assignment_cache[period.nil? ? name : "#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"]
+        @assignment_cache[period.nil? ? name : SwitchbackSlotKey.new(name, period)]
       end
     end
 
