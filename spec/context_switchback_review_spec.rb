@@ -89,7 +89,10 @@ module ContextSwitchbackReviewSpec
     def interrupt_at_line(method, text, hit: 1, occurrence: 1)
       source, start = Context.instance_method(method).source_location
       lines = File.readlines(source)
-      line = (start...lines.length).select { |n| lines[n].strip == text }[occurrence - 1] + 1
+      found = (start...lines.length).select { |n| lines[n].strip == text }[occurrence - 1]
+      raise "line #{text.inspect} not found in #{method}" if found.nil?
+
+      line = found + 1
       cancelled = Class.new(StandardError)
       me = Thread.current
       hits = 0
@@ -202,6 +205,69 @@ module ContextSwitchbackReviewSpec
         names = publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }
         expect(names.sort).to eq(%w[exp_unit holdout_a])
       end
+    end
+
+    # The same at the start of the masked commit, where 1.4.0 had already set the marker.
+    it "keeps an ordinary exposure when the read is cancelled as it commits" do
+      publisher = SwitchbackSpecSupport::Publisher.new
+      context = create_context([unit_experiment(2, "exp_unit")], publisher: publisher)
+      trace, cancelled = interrupt_at_line(:claim_and_queue_exposure, "Thread.handle_interrupt(DEFER_INTERRUPTS) do")
+      trace.enable do
+        context.treatment("exp_unit")
+      rescue cancelled
+        nil
+      end
+      context.treatment("exp_unit")
+      context.publish
+      expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_unit"])
+    end
+
+    # A switchback request rejected with a status accessor that raises is reported as status=unknown:
+    # its verdict is already applied, so the error log is written and the request stays queued.
+    it "reports a switchback rejection whose status accessor raises as status unknown" do
+      response = Object.new
+      response.define_singleton_method(:success?) { false }
+      response.define_singleton_method(:status) { raise ArgumentError, "no status" }
+      logs = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |type, data| logs << [type, data] }
+      sent = []
+      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true), response]))
+      context.instance_variable_set(:@event_logger, logger)
+      context.publish
+      expect(logs).to include([ContextEventLogger::EVENT_TYPE::ERROR, "Publish failed (status=unknown)"])
+      expect(context.pending_count).to eq(1)
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+    end
+
+    # An ordinary exposure keeps the name it was read with, as in 1.4.0: a custom publisher may edit it.
+    it "lets a publisher edit an ordinary exposure's name, as in 1.4.0" do
+      names = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        event.exposures&.each do |e|
+          e.name.prepend("web_")
+          names << e.name.dup
+        end
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([unit_experiment(2, "exp_unit")], publisher: publisher)
+      context.treatment(+"exp_unit")
+      context.publish
+      expect(names).to eq(["web_exp_unit"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    # The key copy keeps a Hash's default value and default proc.
+    it "keeps a Hash's default and default proc when copying its keys" do
+      key = Class.new(String).new("city")
+      with_default = Hash.new(:missing)
+      with_default[key] = +"Lisboa"
+      with_proc = Hash.new { |_h, k| "default #{k}" }
+      with_proc[Class.new(String).new("city")] = +"Lisboa"
+      helper = Context.allocate
+      expect(helper.send(:copy_attribute_value, with_default)[:other]).to eq(:missing)
+      expect(helper.send(:copy_attribute_value, with_proc)[:other]).to eq("default other")
     end
 
     # Identity keys of equal text stay distinct entries in the copy, and none is shared.
@@ -2308,8 +2374,15 @@ module ContextSwitchbackReviewSpec
       response = Object.new
       response.define_singleton_method(:success?) { checks += 1; true }
       context = lone_publish_context(recording_publisher(sent, [response]))
-      source = Context.instance_method(:publish_with_switchbacks).source_location.first
-      line = File.readlines(source).index { |l| l.strip == "Thread.handle_interrupt(DEFER_INTERRUPTS) do" && l.start_with?("          ") && !l.start_with?("            ") } + 1
+      source, start = Context.instance_method(:publish_with_switchbacks).source_location
+      lines = File.readlines(source)
+      found = (start...lines.length).find do |n|
+        l = lines[n]
+        l.strip == "Thread.handle_interrupt(DEFER_INTERRUPTS) do" && l.start_with?("          ") && !l.start_with?("            ")
+      end
+      raise "line not found in publish_with_switchbacks" if found.nil?
+
+      line = found + 1
       stop = Class.new(StandardError)
       trace = TracePoint.new(:line) do |tp|
         next unless tp.path == source && tp.lineno == line

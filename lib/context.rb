@@ -560,12 +560,13 @@ class Context
           # sealed the queue and be stranded.
           check_not_closed?
 
-          # The exposed markers, the exposures and a switchback's attribution
-          # are committed in one step, so a cancellation (Timeout,
-          # Thread#raise) can't leave an assignment marked exposed with
-          # nothing queued, or an exposure to be credited to a later cluster.
-          unless assignment.exposed
-            Thread.handle_interrupt(DEFER_INTERRUPTS) do
+          # The exposed markers, the exposures, a switchback's attribution and
+          # the claim's release are committed in one step, so a cancellation
+          # (Timeout, Thread#raise) can't leave an assignment marked exposed
+          # with nothing queued, or an exposure to be credited to a later
+          # cluster. Releasing the claim here spares a second masked step.
+          Thread.handle_interrupt(DEFER_INTERRUPTS) do
+            unless assignment.exposed
               assignment.exposed = true
 
               # A held-out experiment publishes no exposure of its own, unless
@@ -588,12 +589,16 @@ class Context
                 (holdout_exposures ||= []) << enqueue_exposure(assignment.holdouts[i].name, holdout_assignment, exposed_at)
               end
             end
+            @exposing.delete(assignment)
+            @exposure_condvar.broadcast
+            claimed = false
           end
         end
       ensure
-        # Only the claim is released here (no assignment lock, so an unwinding
-        # timeout is not held up). A no-unit assignment left unexposed after its
-        # unit was set is rebuilt by the next read (see cached_or_new_assignment).
+        # Otherwise (the clock or check_not_closed? raised) only the claim is
+        # released here (no assignment lock, so an unwinding timeout is not
+        # held up). A no-unit assignment left unexposed after its unit was set
+        # is rebuilt by the next read (see cached_or_new_assignment).
         if claimed
           Thread.handle_interrupt(Object => :never) do
             @queue_mutex.synchronize do
@@ -1203,9 +1208,10 @@ class Context
     def enqueue_exposure(name, assignment, exposed_at)
       exposure = Exposure.new
       exposure.id = assignment.id || 0
-      # Frozen copy, so a publisher can't rename it for a later request of a
-      # split publish (or the caller's own String).
-      exposure.name = name.is_a?(String) && !name.frozen? ? name.dup.freeze : name
+      # A switchback exposure gets its own copy, so a publisher renaming it in
+      # one request of a split publish can't rename it in another (or the
+      # caller's String). Ordinary exposures keep the name as 1.4.0 did.
+      exposure.name = assignment.switchback && name.is_a?(String) && !name.frozen? ? name.dup : name
       exposure.unit = assignment.unit_type
       exposure.variant = assignment.variant
       exposure.exposed_at = exposed_at
