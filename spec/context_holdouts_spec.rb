@@ -1333,6 +1333,34 @@ module ContextHoldoutsSpec
         expect(exposures_of(context)).to eq([own, holdout_exposure(11, "holdout_override_var", 1, unit: "user_id")])
       end
 
+      # A variable read cancelled while it queues an exposed override's late holdout exposure leaves the
+      # holdout unmarked, so the next read queues it once (it was marked before the enqueue).
+      it "keeps an override's late holdout exposure when the variable read is cancelled" do
+        exp = with_variables(experiment(1, "exp_override_cancel", unit_type: "user_id", holdout_ids: [11]), "my_var")
+        context = create_context(data_of([exp], [holdout(11, "holdout_override_cancel", HOLDOUT_B, unit_type: "user_id")]),
+                                 units: {}, overrides: { "exp_override_cancel" => 1 })
+        context.variable_value("my_var", "default")
+        context.set_unit("user_id", UID)
+
+        source, start = Context.instance_method(:enqueue_exposure).source_location
+        cancelled = Class.new(StandardError)
+        me = Thread.current
+        trace = TracePoint.new(:line) do |point|
+          next unless point.path == source && point.lineno == start + 1 && Thread.current.equal?(me)
+
+          trace.disable
+          Thread.new { me.raise(cancelled) }.join
+        end
+        trace.enable do
+          context.variable_value("my_var", "default")
+        rescue cancelled
+          nil
+        end
+        context.variable_value("my_var", "default")
+        holdouts = exposures_of(context).select { |e| e[1] == "holdout_override_cancel" }
+        expect(holdouts).to eq([holdout_exposure(11, "holdout_override_cancel", 1, unit: "user_id")])
+      end
+
       it "stops entering the holdout path once an exposed override's holdouts are all exposed" do
         exp = with_variables(experiment(1, "exp_override_warm", unit_type: "user_id", holdout_ids: [11]), "my_var")
         context = create_context(data_of([exp], [holdout(11, "holdout_override_warm", HOLDOUT_B, unit_type: "user_id")]),

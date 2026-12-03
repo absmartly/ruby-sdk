@@ -111,8 +111,7 @@ module ContextSwitchbackReviewSpec
     it "keeps an accepted split request dequeued when cancelled right after its classification" do
       sent = []
       context = split_publish_context(recording_publisher(sent))
-      trace, cancelled = interrupt_at_line(:publish_with_switchbacks,
-                                           "failure = publish_failure(response, failed, tolerate_status: true) if failed")
+      trace, cancelled = interrupt_at_line(:publish_with_switchbacks, "failure = publish_failure(response, failed) if failed")
       trace.enable { expect { context.publish }.to raise_error(cancelled) }
       context.publish
       expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
@@ -222,22 +221,153 @@ module ContextSwitchbackReviewSpec
       expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_unit"])
     end
 
-    # A switchback request rejected with a status accessor that raises is reported as status=unknown:
-    # its verdict is already applied, so the error log is written and the request stays queued.
-    it "reports a switchback rejection whose status accessor raises as status unknown" do
+    # A switchback request rejected with a status accessor that raises (or a Timeout cancelling it)
+    # propagates to the caller, as on the ordinary path and in 1.4.0, and stops further dispatch; the
+    # rejection's verdict is already recorded, so close still drops only that request.
+    [:publish, :close].each do |operation|
+      it "propagates a raising status accessor from a switchback rejection (#{operation})" do
+        response = Object.new
+        response.define_singleton_method(:success?) { false }
+        response.define_singleton_method(:status) { raise ArgumentError, "no status" }
+        sent = []
+        context = split_publish_context(recording_publisher(sent, [response]))
+        expect { context.public_send(operation) }.to raise_error(ArgumentError, "no status")
+        expect(sent.length).to eq(1)
+        expect(context.closed?).to be(false)
+        expect(context.pending_count).to eq(operation == :close ? 1 : 2)
+      end
+    end
+
+    it "lets a Timeout around close cancel a blocking status accessor and stop further dispatch" do
       response = Object.new
       response.define_singleton_method(:success?) { false }
-      response.define_singleton_method(:status) { raise ArgumentError, "no status" }
-      logs = []
-      logger = Object.new
-      logger.define_singleton_method(:handle_event) { |type, data| logs << [type, data] }
+      response.define_singleton_method(:status) do
+        sleep 0.5
+        503
+      end
       sent = []
-      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true), response]))
-      context.instance_variable_set(:@event_logger, logger)
-      context.publish
-      expect(logs).to include([ContextEventLogger::EVENT_TYPE::ERROR, "Publish failed (status=unknown)"])
+      context = split_publish_context(recording_publisher(sent, [response]))
+      expect { Timeout.timeout(0.05, Timeout::Error) { context.close } }.to raise_error(Timeout::Error)
+      expect(sent.length).to eq(1)
+      expect(context.closed?).to be(false)
       expect(context.pending_count).to eq(1)
+    end
+
+    # A key refill that fails part-way (here an unrelated key whose dup raises; Jervasion's case was a
+    # Hash subclass whose default needs a key) keeps the copied cluster value, so the goal callback
+    # can't change the later exposure's. A Hash subclass whose default needs a key is copied too.
+    [
+      ["an unrelated key whose dup raises", Hash, Class.new(String) { define_method(:dup) { raise "no dup" } }],
+      ["a Hash subclass whose default needs a key",
+       Class.new(Hash) { define_method(:default) { |key| super(key) } }, Class.new(String)]
+    ].each do |label, region_class, other_key_class|
+      it "keeps copied cluster values when copying the keys meets #{label}" do
+        bodies = []
+        publisher = json_publisher(bodies)
+        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+          result = original.call(c, event)
+          if event.goals
+            event.attributes.each { |a| a.value["city"].replace("Porto") if a.value.is_a?(Hash) && a.value["city"] }
+          end
+          result
+        end
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                                 attributes: {}, publisher: publisher)
+        clock.now = ANCHOR + 10
+        region = region_class.new
+        region["city"] = +"Lisboa"
+        region[other_key_class.new("other")] = 1
+        context.set_attribute("region", region)
+        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        context.set_attribute("region", { "city" => +"Faro" })
+        context.track("goal")
+        context.publish
+        expect(bodies.length).to eq(2)
+        expect(credited_region_cities(bodies)).to eq(["Lisboa"])
+      end
+    end
+
+    # Cancelled after the publisher returned but before success? ran: the ensure inspects the accepted
+    # response once and dequeues it, so the goal isn't sent again.
+    it "does not resend an accepted request cancelled before its inspection started" do
+      sent = []
+      checks = 0
+      accepted = Object.new
+      accepted.define_singleton_method(:success?) do
+        checks += 1
+        true
+      end
+      context = split_publish_context(recording_publisher(sent, [accepted]))
+      trace, cancelled = interrupt_at_line(:publish_with_switchbacks, "failed = publish_failed?(response, inspection)")
+      trace.enable { expect { context.publish }.to raise_error(cancelled) }
+      context.publish
+      expect(checks).to eq(1)
       expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
+    end
+
+    # A caller editing a String it passed to an earlier peek can't rename the switchback exposure a
+    # later read queues.
+    it "names a cached switchback exposure after the experiment resolved, not the caller's String" do
+      publisher = SwitchbackSpecSupport::Publisher.new
+      context = create_context([switchback], publisher: publisher)
+      clock.now = ANCHOR + 10
+      name = +"exp_sb"
+      context.peek_treatment(name)
+      name.replace("other")
+      context.treatment("exp_sb")
+      context.publish
+      expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_sb"])
+    end
+
+    # Two requests of one split publish for the same experiment, in adjacent periods: a publisher
+    # renaming the first exposure can't rename the second.
+    it "keeps exposure names independent across requests for the same experiment" do
+      names = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        event.exposures&.each do |e|
+          names << e.name.dup
+          e.name.replace("renamed") unless e.name.frozen?
+        end
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      # The same String object for both reads, so a per-name copy cache would hand both one copy.
+      name = +"exp_sb"
+      context.treatment(name)
+      clock.now = ANCHOR + HOUR + 10
+      context.set_attribute("city", "Faro")
+      context.treatment(name)
+      context.set_attribute("city", "Porto")
+      context.publish
+      expect(names).to eq(%w[exp_sb exp_sb])
+    end
+
+    # A read cancelled as it releases its claim after committing (the claim's release is inside the
+    # commit's mask): nothing is left claimed, and the exposure is queued once.
+    it "releases the claim inside the commit mask when the read is cancelled there" do
+      publisher = SwitchbackSpecSupport::Publisher.new
+      context = create_context([unit_experiment(2, "exp_unit")], publisher: publisher)
+      trace, cancelled = interrupt_at_line(:claim_and_queue_exposure, "@exposing.delete(assignment)")
+      masks = 0
+      allow(Thread).to receive(:handle_interrupt).and_wrap_original do |original, *args, &block|
+        masks += 1
+        original.call(*args, &block)
+      end
+      trace.enable do
+        context.treatment("exp_unit")
+      rescue cancelled
+        nil
+      end
+      # The interrupt is deferred to the end of the commit mask, which already released the claim, so
+      # the ensure's masked release never runs: claim + commit only.
+      expect(masks).to eq(2)
+      expect(context.instance_variable_get(:@exposing)).to be_empty
+      context.publish
+      expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_unit"])
     end
 
     # An ordinary exposure keeps the name it was read with, as in 1.4.0: a custom publisher may edit it.
@@ -1667,12 +1797,22 @@ module ContextSwitchbackReviewSpec
       expect(sent.length).to eq(1)
     end
 
+    # Interrupted once success? itself is running: the request stays unclassified and retryable, and
+    # success? is not asked again.
     it "keeps an interrupted response inspection unclassified and retryable" do
       sent = []
-      context = lone_publish_context(recording_publisher(sent))
-      stop = interrupt_on_check(context, [1])
+      stop = Class.new(StandardError)
+      checks = 0
+      response = Object.new
+      response.define_singleton_method(:success?) do
+        checks += 1
+        raise stop if checks == 1
+
+        true
+      end
+      context = lone_publish_context(recording_publisher(sent, [response]))
       expect { context.publish }.to raise_error(stop)
-      expect(context.pending_count).to eq(2)
+      expect([checks, context.pending_count]).to eq([1, 2])
       context.publish
       expect(sent.length).to eq(2)
       expect(context.pending_count).to eq(0)
@@ -1862,7 +2002,7 @@ module ContextSwitchbackReviewSpec
         context = lone_publish_context(recording_publisher(sent, [response]))
         stop = Class.new(StandardError)
         source = Context.instance_method(:publish_with_switchbacks).source_location.first
-        line = File.readlines(source).index { |l| l.strip == "inspecting = true" } + 1
+        line = File.readlines(source).index { |l| l.strip == "failed = publish_failed?(response, inspection)" } + 1
         trace = TracePoint.new(:line) do |tp|
           next unless tp.path == source && tp.lineno == line
 
@@ -1947,6 +2087,16 @@ module ContextSwitchbackReviewSpec
           cities = body["attributes"].select { |a| a["name"] == "city" && a["setAt"] <= exposure["exposedAt"] }
           latest = cities.map { |a| a["setAt"] }.max
           cities.reverse.find { |a| a["setAt"] == latest }&.dig("value")
+        end
+      end
+    end
+
+    def credited_region_cities(bodies)
+      bodies.flat_map do |body|
+        (body["exposures"] || []).map do |exposure|
+          regions = body["attributes"].select { |a| a["name"] == "region" && a["setAt"] <= exposure["exposedAt"] }
+          latest = regions.map { |a| a["setAt"] }.max
+          regions.reverse.find { |a| a["setAt"] == latest }&.dig("value", "city")
         end
       end
     end
@@ -2114,7 +2264,7 @@ module ContextSwitchbackReviewSpec
     # (not an earlier one) and close's drop never applies to a response that raises.
     def raise_at_classification(hit)
       source = Context.instance_method(:publish_with_switchbacks).source_location.first
-      line = File.readlines(source).index { |l| l.strip == "inspecting = true" } + 1
+      line = File.readlines(source).index { |l| l.strip == "failed = publish_failed?(response, inspection)" } + 1
       stop = Class.new(StandardError)
       hits = 0
       trace = TracePoint.new(:line) do |tp|

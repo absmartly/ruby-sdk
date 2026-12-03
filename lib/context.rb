@@ -928,7 +928,9 @@ class Context
       events.each_with_index do |event, i|
         response = NO_RESPONSE
         failed = NO_RESPONSE
-        inspecting = false
+        # Set by publish_failed? in the expression that calls the response's
+        # own success? or exception, so it is true only once one of them ran.
+        inspection = [false]
         recorded = false
         begin
           begin
@@ -937,13 +939,12 @@ class Context
             log_error(e)
             raise
           end
-          # Predicates run under the caller's mask. Once inspection starts, a
+          # Predicates run under the caller's mask. Once one has started, a
           # raise leaves this request unclassified, not checked a second time.
-          inspecting = true
-          # Recorded in the statement that classifies, so a cancellation right
-          # after it still has the verdict for the ensure to apply.
-          failed = publish_failed?(response)
-          failure = publish_failure(response, failed, tolerate_status: true) if failed
+          # The verdict is recorded in the statement that classifies, so a
+          # cancellation right after it still has it for the ensure to apply.
+          failed = publish_failed?(response, inspection)
+          failure = publish_failure(response, failed) if failed
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
             remove_delivered(sent, members[i]) if !failed || drop_rejected
             recorded = true
@@ -952,7 +953,7 @@ class Context
           # A response received before cancellation still gets inspected, but
           # never under the queue mask. A known verdict is applied even when
           # cancellation lands between inspection and the queue transition.
-          failed = publish_failed?(response) unless response.equal?(NO_RESPONSE) || inspecting
+          failed = publish_failed?(response, inspection) unless response.equal?(NO_RESPONSE) || inspection[0]
           unless recorded || failed.equal?(NO_RESPONSE)
             Thread.handle_interrupt(DEFER_INTERRUPTS) do
               remove_delivered(sent, members[i]) if !failed || drop_rejected
@@ -1082,20 +1083,14 @@ class Context
       copy.equal?(name) || (copy.is_a?(String) && SAME_TEXT.bind_call(copy, name))
     end
 
-    # The failure a rejected response reports. With tolerate_status (the
-    # switchback path, which has already dequeued by its verdict), a status
-    # accessor that raises reports "unknown" instead of failing the publish.
-    def publish_failure(response, verdict, tolerate_status: false)
+    # The failure a rejected response reports. A status accessor that raises
+    # (or is cancelled) fails the publish as in 1.4.0; on the switchback path
+    # the verdict is already recorded, so the ensure still applies it.
+    def publish_failure(response, verdict)
       return response if response.is_a?(Exception)
       return verdict.first if verdict.is_a?(Array)
 
-      status = begin
-        response.respond_to?(:status) ? response.status : "unknown"
-      rescue StandardError
-        raise unless tolerate_status
-
-        "unknown"
-      end
+      status = response.respond_to?(:status) ? response.status : "unknown"
       StandardError.new("Publish failed (status=#{status})")
     end
 
@@ -1184,13 +1179,16 @@ class Context
     end
 
     # Keep an exception separately from the boolean rejection, including when it is true.
-    def publish_failed?(result)
+    # With inspection, its first element is set in the same expression that
+    # calls the response's own exception or success?, so an interrupt can't
+    # land between marking the inspection started and starting it.
+    def publish_failed?(result, inspection = nil)
       return true if result.is_a?(Exception)
 
-      exception = result.exception if result.respond_to?(:exception)
+      exception = (inspection.nil? || (inspection[0] = true)) && result.exception if result.respond_to?(:exception)
       return [exception] if exception
 
-      result.respond_to?(:success?) && !result.success?
+      result.respond_to?(:success?) && (inspection.nil? || (inspection[0] = true)) && !result.success?
     end
 
     def raise_publish_failure(failure)
@@ -1208,10 +1206,10 @@ class Context
     def enqueue_exposure(name, assignment, exposed_at)
       exposure = Exposure.new
       exposure.id = assignment.id || 0
-      # A switchback exposure gets its own copy, so a publisher renaming it in
-      # one request of a split publish can't rename it in another (or the
-      # caller's String). Ordinary exposures keep the name as 1.4.0 did.
-      exposure.name = assignment.switchback && name.is_a?(String) && !name.frozen? ? name.dup : name
+      # A switchback slot already holds its own frozen name (see
+      # switchback_assignment); an ordinary exposure keeps the caller's, as
+      # in 1.4.0.
+      exposure.name = name
       exposure.unit = assignment.unit_type
       exposure.variant = assignment.variant
       exposure.exposed_at = exposed_at
@@ -1889,11 +1887,16 @@ class Context
       holdout_exposures = nil
       @queue_mutex.synchronize do
         check_not_closed?
-        holdout_assignments.each_with_index do |holdout_assignment, i|
-          next if holdout_assignment.nil? || holdout_assignment.exposed
+        # Markers and exposures commit together, as on the exposure claim
+        # path, so a cancelled read can't leave a holdout marked with nothing
+        # queued.
+        Thread.handle_interrupt(DEFER_INTERRUPTS) do
+          holdout_assignments.each_with_index do |holdout_assignment, i|
+            next if holdout_assignment.nil? || holdout_assignment.exposed
 
-          holdout_assignment.exposed = true
-          (holdout_exposures ||= []) << enqueue_exposure(assignment.holdouts[i].name, holdout_assignment, exposed_at)
+            holdout_assignment.exposed = true
+            (holdout_exposures ||= []) << enqueue_exposure(assignment.holdouts[i].name, holdout_assignment, exposed_at)
+          end
         end
       end
       holdout_exposures&.each { |e| log_event(ContextEventLogger::EVENT_TYPE::EXPOSURE, e) }
@@ -2240,20 +2243,38 @@ class Context
         # refilled from a fresh table with copied keys (transform_keys! can
         # merge or duplicate identity keys of equal text), keeping its class,
         # identity comparison and default.
-        copy_hash_keys(copy) if copy.each_key.any? { |key| key.is_a?(String) && !key.frozen? }
+        copy_hash_keys(copy)
       end
       copy
     rescue StandardError
       copies[value] = value
     end
 
+    HASH_EACH_KEY = Hash.instance_method(:each_key)
+    HASH_EACH_PAIR = Hash.instance_method(:each_pair)
+    HASH_DEFAULT = Hash.instance_method(:default)
+    HASH_DEFAULT_PROC = Hash.instance_method(:default_proc)
+    HASH_SET_DEFAULT = Hash.instance_method(:default=)
+    HASH_SET_DEFAULT_PROC = Hash.instance_method(:default_proc=)
+    HASH_REPLACE = Hash.instance_method(:replace)
+    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_DEFAULT, :HASH_DEFAULT_PROC, :HASH_SET_DEFAULT,
+                     :HASH_SET_DEFAULT_PROC, :HASH_REPLACE
+
+    # Gives a copied Hash its own mutable String keys, through Hash's own
+    # methods, so a subclass overriding default, each_pair or replace can't
+    # break the copy. If it fails anyway, the copy keeps its copied values
+    # with the keys it had, rather than the caller's Hash being shared.
     def copy_hash_keys(hash)
+      return unless HASH_EACH_KEY.bind_call(hash).any? { |key| key.is_a?(String) && !key.frozen? }
+
       fresh = hash.compare_by_identity? ? {}.compare_by_identity : {}
-      hash.each_pair { |key, item| fresh[key.is_a?(String) && !key.frozen? ? key.dup : key] = item }
-      default_proc = hash.default_proc
-      default = hash.default
-      hash.replace(fresh)
-      default_proc.nil? ? hash.default = default : hash.default_proc = default_proc
+      HASH_EACH_PAIR.bind_call(hash) { |key, item| fresh[key.is_a?(String) && !key.frozen? ? key.dup : key] = item }
+      default_proc = HASH_DEFAULT_PROC.bind_call(hash)
+      default = HASH_DEFAULT.bind_call(hash)
+      HASH_REPLACE.bind_call(hash, fresh)
+      default_proc.nil? ? HASH_SET_DEFAULT.bind_call(hash, default) : HASH_SET_DEFAULT_PROC.bind_call(hash, default_proc)
+    rescue StandardError
+      nil
     end
 
     # An attribute name as the published JSON writes it (UTF-8 text, so a
@@ -2334,7 +2355,10 @@ class Context
       end
 
       assignment = Assignment.new
-      assignment.name = name
+      # The slot's own frozen copy, so a caller editing a String it passed to
+      # an earlier read can't rename the exposure a later read queues, and a
+      # publisher can't rename it for another request of a split publish.
+      assignment.name = name.frozen? ? name : name.dup.freeze
       assignment.eligible = true
       assignment.custom_assignment = custom
       assignment.switchback = true
