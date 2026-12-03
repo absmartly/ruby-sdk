@@ -13,7 +13,7 @@ require "uri"
 # PUT /context (track -> publish). Asserts the wire contract.
 class LocalTestServer
   attr_reader :port, :requests
-  attr_accessor :put_status
+  attr_accessor :put_status, :context_body
 
   def initialize
     @server = TCPServer.new("127.0.0.1", 0)
@@ -55,7 +55,7 @@ class LocalTestServer
 
     if method == "GET"
       status_line = "200 OK"
-      response_body = '{"experiments":[]}'
+      response_body = @mutex.synchronize { @context_body } || '{"experiments":[]}'
     else
       status = @mutex.synchronize { @put_status }
       status_line = status == 200 ? "200 OK" : "#{status} Service Unavailable"
@@ -85,6 +85,106 @@ RSpec.describe "Local server integration (real HTTP)" do
   let(:server) { LocalTestServer.new }
 
   after { server.stop }
+
+  # A configured application version reaches the wire on both requests.
+  it "sends a configured X-Application-Version on the real GET and PUT" do
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev",
+                                         application_version: 42)
+    context_config = ContextConfig.create
+    context_config.set_unit("user_id", "123456789")
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    context.track("payment", { value: 99 })
+    context.publish
+
+    get_req = server.requests.find { |r| r[:method] == "GET" }
+    put_req = server.requests.find { |r| r[:method] == "PUT" }
+    expect([get_req, put_req].map { |r| r[:headers]["x-application-version"] }).to eq(%w[42 42])
+  end
+
+  # A switchback exposure whose cluster attribute changed after it was served goes in a PUT of
+  # its own carrying the served value, while the goal's PUT carries the current one.
+  it "sends a split switchback exposure with its served cluster over real HTTP" do
+    anchor = (Time.now.to_i * 1000 / 3_600_000) * 3_600_000
+    server.context_body = JSON.generate(experiments: [{
+      id: 1, name: "exp_sb", unitType: "store_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
+      variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
+      trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "website" }],
+      randomizationType: "switchback", switchbackClusters: { store_id: "city" },
+      switchbackStartAt: anchor, switchbackPeriodMs: 3_600_000
+    }])
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
+    context_config = ContextConfig.create
+    context_config.set_unit("store_id", "s1")
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    # One fixed millisecond for the reads and writes below (the default HTTP client and publisher
+    # are still real), so the later "city" wins the Collector's same-millisecond tie.
+    fixed = anchor + 10
+    allow(Process).to receive(:clock_gettime).and_call_original
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond).and_return(fixed)
+    context.set_attribute("city", "Lisboa")
+    context.treatment("exp_sb")
+    context.set_attribute("city", "Faro")
+    context.track("payment", { value: 99 })
+    context.publish
+
+    puts_ = server.requests.select { |r| r[:method] == "PUT" }.map { |r| JSON.parse(r[:body]) }
+    expect(puts_.length).to eq(2)
+    goal_body = puts_.find { |b| b["goals"] }
+    exposure_body = puts_.find { |b| b["exposures"] }
+    expect(goal_body["exposures"]).to be_nil
+    expect(goal_body["goals"].first["achievedAt"]).to eq(fixed)
+    expect(exposure_body["goals"]).to be_nil
+    expect(exposure_body["exposures"].map { |e| e["name"] }).to eq(["exp_sb"])
+    cities = ->(body) { body["attributes"].select { |a| a["name"] == "city" }.map { |a| a["value"] } }
+    expect(cities.call(exposure_body)).to eq(["Lisboa"])
+    expect(cities.call(goal_body)).to include("Faro")
+  end
+
+  # Every timestamp on a real PUT is the event's epoch-millisecond clock reading (1.4.0 sent the
+  # context-creation time in seconds), and publishedAt is never before the latest queued event.
+  it "sends epoch-millisecond timestamps on a real PUT" do
+    server.context_body = JSON.generate(experiments: [{
+      id: 2, name: "exp_unit", unitType: "user_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
+      variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
+      trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "website" }]
+    }])
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
+    context_config = ContextConfig.create
+    context_config.set_unit("user_id", "123456789")
+    base = 1_767_225_600_000
+    now = base
+    allow(Process).to receive(:clock_gettime).and_call_original
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond) { now }
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    now = base + 123
+    context.set_attribute("tier", "gold")
+    now = base + 456
+    context.treatment("exp_unit")
+    now = base + 789
+    context.track("payment", { value: 99 })
+    # The clock steps back before the publish: publishedAt is clamped to the latest event.
+    now = base + 50
+    context.publish
+
+    # A second publish with the clock moving forward: publishedAt is the clock's own reading.
+    now = base + 900
+    context.track("refund")
+    now = base + 950
+    context.publish
+
+    bodies = server.requests.select { |r| r[:method] == "PUT" }.map { |r| JSON.parse(r[:body]) }
+    expect(bodies.length).to eq(2)
+    body = bodies.first
+    expect(body["attributes"].map { |a| a["setAt"] }).to eq([base + 123])
+    expect(body["exposures"].map { |e| e["exposedAt"] }).to eq([base + 456])
+    expect(body["goals"].map { |g| g["achievedAt"] }).to eq([base + 789])
+    expect(body["publishedAt"]).to eq(base + 789)
+    expect(bodies.last["goals"].map { |g| g["achievedAt"] }).to eq([base + 900])
+    expect(bodies.last["publishedAt"]).to eq(base + 950)
+  end
 
   it "performs a real GET /context and PUT /context against a local server" do
     sdk = ABSmartly.new(

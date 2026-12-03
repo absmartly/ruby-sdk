@@ -5,7 +5,8 @@ require_relative "default_http_client_config"
 class ClientConfig
   attr_accessor :endpoint, :api_key, :environment, :application, :deserializer,
                 :serializer, :executor, :connect_timeout, :connection_request_timeout,
-                :retry_interval, :max_retries, :retry_statuses, :retry_connection_failures
+                :retry_interval, :max_retries, :retry_statuses, :retry_connection_failures,
+                :application_version
 
   def self.create
     ClientConfig.new
@@ -18,14 +19,16 @@ class ClientConfig
     client_config.environment = properties["#{prefix}environment".to_sym]
     client_config.application = properties["#{prefix}application".to_sym]
     client_config.api_key = properties["#{prefix}apikey".to_sym]
+    client_config.application_version = properties["#{prefix}application_version".to_sym]
     client_config
   end
 
-  def initialize(endpoint: nil, environment: nil, application: nil, api_key: nil)
+  def initialize(endpoint: nil, environment: nil, application: nil, api_key: nil, application_version: nil)
     @endpoint = endpoint
     @environment = environment
     @application = application
     @api_key = api_key
+    @application_version = application_version
   end
 
   def context_data_deserializer

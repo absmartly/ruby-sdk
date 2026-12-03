@@ -11,13 +11,13 @@ The ABsmartly Ruby SDK is compatible with Ruby versions 2.7 and later. For the b
 Install the gem and add to the application's Gemfile by executing:
 
 ```bash
-bundle add absmartly-sdk --version "~> 1.4"
+bundle add absmartly-sdk --version "~> 1.5"
 ```
 
 If bundler is not being used to manage dependencies, install the gem by executing:
 
 ```bash
-gem install absmartly-sdk -v 1.4.0
+gem install absmartly-sdk -v 1.5.0
 ```
 
 ## Getting Started
@@ -83,6 +83,7 @@ client_config.endpoint = "https://your-company.absmartly.io/v1"
 client_config.api_key = "YOUR-API-KEY"
 client_config.application = "website"
 client_config.environment = "development"
+client_config.application_version = 1_000_003 # optional; a whole number, sent as X-Application-Version
 client_config.connect_timeout = 3.0
 client_config.connection_request_timeout = 3.0
 client_config.retry_interval = 0.5
@@ -111,6 +112,7 @@ sdk = ABSmartly.create(sdk_config)
 | timeout                    | `Integer`                         |  &#10060; | `3000`  | The connection and request timeout in milliseconds. Converted to seconds internally.                                                                                          |
 | retries                    | `Integer`                         |  &#10060; | `5`     | The maximum number of retries before giving up.                                                                                                                               |
 | context_event_logger       | `ContextEventLogger`              |  &#10060; | `nil`   | A `ContextEventLogger` instance implementing `handle_event(event, data)` to receive SDK events. See "Custom Event Logger" below.                                             |
+| application_version        | `Integer` or `String`             |  &#10060; | `nil`   | Your application's version, sent as the `X-Application-Version` header. The collector only accepts a whole number, so a value of 1 to 18 digits (e.g. `1000003` or `"1000003"`) is sent as is and anything else (`nil`, `"2.4.1"`) as `0`. Also `config.application_version` with `Absmartly.configure_client` or `ClientConfig`. |
 
 ## Creating a New Context
 
@@ -318,7 +320,7 @@ Experiments can define assignment rules on the Web Console. They are evaluated i
 - An `assign` rule gives a fixed variant.
 - A `split` rule randomizes the unit over its own percentages, e.g. `20/30/50`. While the experiment's unit is missing, it gives the full-on variant (0 for an experiment that is not full-on); once the unit is set, the rule is re-resolved unless that variant was already exposed.
 
-Rule conditions are audience expressions, so they can use your attributes, `application`, `environment` and the `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte` operators, e.g. `{"semver_gte": [{"var": "app_version"}, {"value": "2.4.0"}]}`.
+Rule conditions are audience expressions, so they can use your attributes, `application`, `environment` and the `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte` operators, e.g. `{"semver_gte": [{"var": "app_version"}, {"value": "2.4.0"}]}`. `contains` is an alias of `in` (`[haystack, needle]`: list membership, a substring of a string, a key of an object), e.g. `{"contains": [{"var": "tags"}, {"value": "beta"}]}`.
 
 ### Holdouts
 
@@ -331,6 +333,28 @@ Experiments can be covered by holdouts set up on the Web Console. A holdout keep
 - `set_override` and a matching assignment rule still win over a holdout; the holdout's exposure is still queued.
 - Peeking (`peek_treatment`, `peek_variable_value`) never queues exposures.
 - Set the unit before reading a covered experiment. An experiment read with `treatment` or `variable_value` before its unit type is set gets no holdout arm; `set_unit` alone does not change that exposed assignment or expose the holdout for it. A later refresh that changes the experiment or its coverage can rebuild the assignment. The exception is an overridden experiment, as in the Java SDK: its holdout is exposed by the next `variable_value` read after `set_unit` (not by `treatment`); the override still wins.
+
+### Switchback Experiments
+
+A switchback experiment is randomized over clusters and time: a variant is drawn for each cluster (for example, a store's region) and each period of a fixed time grid, and every unit in that cluster shares the period's draw; overrides, assignment rules, strict audiences, full-on, traffic and custom assignments can still change the variant a unit gets. Consecutive periods can draw the same variant. The SDK serves switchbacks set up on the Web Console with no code changes, as the Collector and the Java SDK do. Set the attribute that holds each unit's cluster value:
+
+```ruby
+context.set_unit(:store_id, "store-123")
+context.set_attribute(:region, "lisbon")       # cluster attribute path "region"
+# or a nested value, with the cluster attribute path "region/city":
+# context.set_attribute(:region, { "city" => "lisbon" })
+
+context.treatment("delivery_fee_test")        # the variant of cluster "lisbon" in the current period
+```
+
+- The experiment names, in order, the unit types it is linked to and the attribute path holding each one's cluster value. The first linked unit, in that order, whose attribute has a value serves the experiment; its exposure is sent under that unit.
+- A cluster value is a non-empty string, used as is, or an Integer, keyed by its decimal text. A Float (even `3.0`), `true`/`false`, a Hash, an Array, `""` and `nil` give no value. A `String` subclass is read as its JSON, the value the request carries. Switchbacks do not support floats on the experiment side either: a Float entry in the allowed cluster values (`2.5`, `3.0`) matches no cluster.
+- With no value, linked units that disagree, or a value the experiment does not allow, the unit gets control (variant 0) and no exposure is sent. Without a unit of a linked type, the experiment does not apply.
+- Before the experiment's start the unit gets control and no exposure is sent; an assignment rule, a strict audience mismatch and full-on still apply.
+- A period keeps a copy of the cluster attribute values it read, so changing a value you passed to `set_attribute` in place (a String's text, a Hash or Array entry) does not change the cluster served. Changing a key of an identity-compared Hash (`compare_by_identity`) in place is not supported. Set a new value with `set_attribute` instead.
+- Set the cluster attribute before the first read in a period. Changing it mid-period, before the exposure, is not supported: the period keeps the value it first read, and the change takes effect in the next period.
+- One exposure is sent per experiment and period while its assignment is unchanged. A change within the period that rebuilds it (a new custom assignment or override, a refresh that changes the experiment) sends one more. So does a period the clock returns to after it stopped being one of the two most recent. The attribute is read once per period: setting it again takes effect in the next period. An exposure whose cluster or serving unit the later attributes or units would change is published in a request of its own, with what its period read, so the Collector credits the cluster that was served.
+- `set_override`, assignment rules, strict audiences, full-on and `set_custom_assignment` apply as for other experiments. Holdouts never apply to a switchback.
 
 ### Custom Assignments
 
@@ -450,7 +474,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Error`     | `Context` receives an error                             | Error object thrown                          |
 | `Ready`     | `Context` turns ready                                   | ContextData used to initialize the context   |
 | `Refresh`   | `Context.refresh()` method succeeds                     | ContextData used to refresh the context      |
-| `Publish`   | `Context.publish()` method succeeds                     | PublishEvent sent to the collector           |
+| `Publish`   | Each request a publish delivers (one per `publish()`, or one per request when a switchback exposure is sent in a request of its own; a later request in the same call can still fail) | PublishEvent sent to the collector |
 | `Exposure`  | `Context.treatment()` method succeeds on first exposure | Exposure data enqueued for publishing        |
 | `Goal`      | `Context.track()` method succeeds                       | GoalAchievement enqueued for publishing      |
 | `Close`     | `Context.close()` method succeeds the first time        | `nil`                                        |

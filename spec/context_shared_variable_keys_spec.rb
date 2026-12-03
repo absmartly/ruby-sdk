@@ -655,25 +655,30 @@ module ContextSharedVariableKeysSpec
         expect(exposures_of(context)).to eq([assigned("holdout_a"), assigned("holdout_b"), assigned("exp_high")])
       end
 
-      it "stamps a loser's holdout exposure with the read's clock" do
-        ticks = (1000..).step(1000).each
-        allow(clock).to receive(:to_i) { ticks.next }
-        context = create_context([strict_mismatch(1, "exp_low").merge(holdoutIds: [11]), experiment(2, "exp_high")],
-                                 holdouts: [holdout(11, "holdout_a", NOT_HOLDING_OUT)])
+      # A clock that responds to call is read on every call, so each read is counted.
+      context "with a live clock" do
+        let(:ticks) { (1000..).step(1000).each }
+        let(:clock) { -> { ticks.next } }
 
-        context.variable_value("color", "default")
-        context.publish
-        expect(published.flat_map(&:exposures).map { |e| [e.name, e.exposed_at] }).to eq([["holdout_a", 2000],
-                                                                                          ["exp_high", 3000]])
-      end
+        it "stamps a loser's holdout exposure with the read's clock" do
+          context = create_context([strict_mismatch(1, "exp_low").merge(holdoutIds: [11]), experiment(2, "exp_high")],
+                                   holdouts: [holdout(11, "holdout_a", NOT_HOLDING_OUT)])
 
-      it "reads the clock only for the first exposures, not on warm reads past a covered loser" do
-        context = create_context([strict_mismatch(1, "exp_low").merge(holdoutIds: [11]), experiment(2, "exp_high")],
-                                 holdouts: [holdout(11, "holdout_a", NOT_HOLDING_OUT)])
-        context.variable_value("color", "default")
+          context.variable_value("color", "default")
+          context.publish
+          # 1000 is set_attribute's setAt.
+          expect(published.flat_map(&:exposures).map { |e| [e.name, e.exposed_at] }).to eq([["holdout_a", 2000],
+                                                                                            ["exp_high", 3000]])
+        end
 
-        expect(clock).not_to receive(:to_i)
-        3.times { context.variable_value("color", "default") }
+        it "reads the clock only for the first exposures, not on warm reads past a covered loser" do
+          context = create_context([strict_mismatch(1, "exp_low").merge(holdoutIds: [11]), experiment(2, "exp_high")],
+                                   holdouts: [holdout(11, "holdout_a", NOT_HOLDING_OUT)])
+          context.variable_value("color", "default")
+
+          expect(ticks).not_to receive(:next)
+          3.times { context.variable_value("color", "default") }
+        end
       end
 
       it "queues no loser holdout exposure once a logger callback closed the context" do

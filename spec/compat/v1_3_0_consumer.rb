@@ -139,9 +139,9 @@ rescue Exception => e
   check.("close on rejected publish does not raise (#{e.class})", false)
 end
 
-# Float/encoded UIDs hash from to_s bytes as in 1.3.0.
-check.("Hashing.hash_unit(1.5)", Hashing.hash_unit(1.5) == Hashing.hash_unit("1.5"))
-check.("VariantAssigner float", VariantAssigner.new(125.75).key == VariantAssigner.new("125.75").key)
+# 1.5.0 hashes Float UIDs from JavaScript's toFixed(0) text, as every other SDK does.
+check.("Hashing.hash_unit(1.5)", Hashing.hash_unit(1.5) == Hashing.hash_unit("2"))
+check.("VariantAssigner float", VariantAssigner.new(125.75).key == VariantAssigner.new("126").key)
 
 results.each { |n, s| puts "#{s} #{n}" }
 exit(results.all? { |_, s| s == "ok" } ? 0 : 1)

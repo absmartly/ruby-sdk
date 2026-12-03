@@ -72,7 +72,7 @@ RSpec.describe Context do
     ]
   }
   let(:clock) { Time.at(1620000000000 / 1000) }
-  let(:clock_in_millis) { clock.to_i }
+  let(:clock_in_millis) { clock.to_i * 1000 }
 
   let(:descr) { DefaultContextDataDeserializer.new }
   let(:json) { resource("context.json") }
@@ -431,20 +431,38 @@ RSpec.describe Context do
     expect(context.get_units[:db_user_id]).to eq(125)
   end
 
-  it "numeric uid assigns and publishes like its to_s text, as in v1.3.0" do
+  # As the JavaScript SDK hashes a number's toFixed(0) text (1.5.0; 1.4.0 hashed Float#to_s).
+  it "numeric uid assigns and publishes like its toFixed(0) text, as in the JavaScript SDK" do
     make = lambda do |uid|
       config = ContextConfig.create
       config.set_units(units.merge(session_id: uid))
       create_context(data_future_ready, config: config)
     end
     numeric = make.call(125.75)
-    string = make.call("125.75")
+    string = make.call("126")
     %w[exp_test_ab exp_test_abc exp_test_fullon].each do |name|
       expect(numeric.treatment(name)).to eq(string.treatment(name))
     end
-    expect(VariantAssigner.new(125.0).key).to eq(VariantAssigner.new("125.0").key)
-    expect(VariantAssigner.new(125.75).key).to eq(VariantAssigner.new("125.75").key)
+    # 7.25 lands in other variants under Float#to_s ("7.25"), so these also pin ordinary assignment.
+    expect(%w[exp_test_ab exp_test_abc].map { |name| make.call(7.25).treatment(name) }).to eq([1, 2])
+    expect(%w[exp_test_ab exp_test_abc].map { |name| make.call("7").treatment(name) }).to eq([1, 2])
+    expect(%w[exp_test_ab exp_test_abc].map { |name| make.call("7.25").treatment(name) }).to eq([0, 1])
+    expect(VariantAssigner.new(125.0).key).to eq(VariantAssigner.new("125").key)
+    expect(VariantAssigner.new(125.75).key).to eq(VariantAssigner.new("126").key)
     expect(VariantAssigner.new(125).key).to eq(VariantAssigner.new("125").key)
+
+    # On the wire, the ordinary publish carries the MD5 of "126" (computed outside Ruby), not of
+    # Float#to_s "125.75" (DLsKSBpnnh4fCt33hOku3w).
+    published = []
+    handler = Object.new
+    handler.define_singleton_method(:publish) { |_c, e| published << e; OpenStruct.new(success?: true) }
+    config = ContextConfig.create
+    config.set_units(session_id: 125.75)
+    context = create_context(data_future_ready, config: config, evt_handler: handler)
+    context.treatment("exp_test_ab")
+    context.publish
+    expect(published.length).to eq(1)
+    expect(published[0].units.map { |u| [u.type, u.uid] }).to eq([["session_id", "BpBZt--EDwx0qBTskje27A"]])
   end
 
   it "set unit converts symbols and string-like uids to strings, as in v1.3.0" do
