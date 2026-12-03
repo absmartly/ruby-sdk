@@ -967,9 +967,10 @@ class Context
         end
         return [event, response, failure] if failed && !drop_rejected
 
-        # A cancellation (Timeout, Thread#raise) of the delivery notification
-        # reaches the caller before any later request is sent; a logger that
-        # fails is still ignored, as on the ordinary path.
+        # A caller's Timeout that interrupts the delivery notification (or a
+        # non-StandardError such as Interrupt) reaches the caller before any
+        # later request is sent; a logger that fails is still ignored, as on
+        # the ordinary path.
         if failed
           notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure.message)
         else
@@ -980,15 +981,16 @@ class Context
     end
 
     # log_event for a split publish's per-request notification, except that
-    # a Timeout::Error escaping the logger is a cancellation and propagates
-    # (the default Timeout form already does), so no later request of the
-    # split is sent. A Timeout the logger handles itself stays its own; the
-    # logger's other failures are ignored, as log_event does.
+    # a Timeout::Error itself escaping the logger is a cancellation and
+    # propagates (the default Timeout form already does), so no later request
+    # of the split is sent. A Timeout the logger handles itself stays its own;
+    # the logger's other failures, its sink's Net::ReadTimeout and other
+    # Timeout::Error subclasses included, are ignored, as log_event does.
     def notify_delivery(event, data)
       @event_logger&.handle_event(event, data)
-    rescue Timeout::Error
-      raise
-    rescue StandardError
+    rescue StandardError => e
+      raise if e.instance_of?(Timeout::Error)
+
       nil
     end
 

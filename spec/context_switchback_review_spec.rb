@@ -2,6 +2,7 @@
 
 require "switchback_support"
 require "timeout"
+require "net/protocol"
 
 # Switchback publish, clock and identity edge cases: clock re-entry, cancelled and rejected
 # split publishes, checked cluster values and allow-list identity.
@@ -251,6 +252,23 @@ module ContextSwitchbackReviewSpec
       expect(sent.length).to eq(1)
       expect(context.closed?).to be(false)
       expect(context.pending_count).to eq(1)
+    end
+
+    # A logger that fails (its own sink timing out included) is ignored, as on the ordinary path: publish
+    # sends the rest and returns normally.
+    [RuntimeError.new("logger down"), Net::ReadTimeout.new].each do |error|
+      it "ignores a logger raising #{error.class} during a split delivery notification" do
+        sent = []
+        logger = Object.new
+        logger.define_singleton_method(:handle_event) do |type, _data|
+          raise error if type == ContextEventLogger::EVENT_TYPE::PUBLISH
+        end
+        context = split_publish_context(recording_publisher(sent, []))
+        context.instance_variable_set(:@event_logger, logger)
+        expect { context.publish }.not_to raise_error
+        expect(sent.length).to eq(2)
+        expect(context.pending_count).to eq(0)
+      end
     end
 
     # A Timeout the logger starts and handles itself is the logger's own: publish sends the rest and

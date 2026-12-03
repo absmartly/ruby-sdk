@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "timeout"
 require "context"
 require "context_config"
 require "audience_matcher"
@@ -18,6 +19,12 @@ module SwitchbackSpecSupport
   DAY = 24 * HOUR
   # 2026-01-01T00:00:00Z, hour aligned.
   ANCHOR = 1_767_225_600_000
+  # A read that loops (a slot the claim can never find) fails its example instead of hanging the run.
+  EXAMPLE_TIMEOUT = 10
+
+  def self.included(group)
+    group.around { |example| Timeout.timeout(EXAMPLE_TIMEOUT) { example.run } }
+  end
 
   # bigdecimal is a bundled gem, not in the Gemfile, from Ruby 3.4.
   def self.big_decimal?
