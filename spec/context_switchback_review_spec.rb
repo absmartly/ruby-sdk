@@ -251,11 +251,34 @@ module ContextSwitchbackReviewSpec
         end
         OpenStruct.new(success?: true)
       end
+      exposures = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, data|
+        exposures << data if type == ContextEventLogger::EVENT_TYPE::EXPOSURE
+      end
       context = create_context([unit_experiment(2, "exp_unit")], publisher: publisher)
-      context.treatment(+"exp_unit")
+      context.instance_variable_set(:@event_logger, logger)
+      name = +"exp_unit"
+      context.treatment(name)
+      # The logger gets the caller's own String, as in 1.4.0.
+      expect(exposures.map(&:name).first).to equal(name)
       context.publish
       expect(names).to eq(["web_exp_unit"])
       expect(context.pending_count).to eq(0)
+    end
+
+    # A first ordinary exposure takes two deferred-interrupt steps, as in 1.4.0: the claim, then the
+    # commit, which also releases the claim (not a third masked step in the ensure).
+    it "commits and releases a first ordinary exposure in one masked step after its claim" do
+      context = create_context([unit_experiment(2, "exp_unit")])
+      context.peek_treatment("exp_unit")
+      masks = 0
+      allow(Thread).to receive(:handle_interrupt).and_wrap_original do |original, *args, &block|
+        masks += 1
+        original.call(*args, &block)
+      end
+      context.treatment("exp_unit")
+      expect(masks).to eq(2)
     end
 
     # The key copy keeps a Hash's default value and default proc.
