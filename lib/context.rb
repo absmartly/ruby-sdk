@@ -3,6 +3,7 @@
 # Fiber.current and Fiber#alive? before Ruby 3.1.
 require "fiber"
 require "set"
+require "timeout"
 require_relative "hashing"
 require_relative "type_utils"
 require_relative "variant_assigner"
@@ -978,14 +979,17 @@ class Context
       [nil, response]
     end
 
-    # log_event for a split publish's per-request notification, with
-    # interrupts deferred while the logger runs: a caller's cancellation
-    # (Timeout, including its Timeout::Error form, or Thread#raise) can't be
-    # swallowed by the logger's own rescue and is delivered as soon as it
-    # returns, before any later request of the split is sent. The logger's
-    # own failures are ignored, as log_event does.
+    # log_event for a split publish's per-request notification, except that
+    # a Timeout::Error escaping the logger is a cancellation and propagates
+    # (the default Timeout form already does), so no later request of the
+    # split is sent. A Timeout the logger handles itself stays its own; the
+    # logger's other failures are ignored, as log_event does.
     def notify_delivery(event, data)
-      Thread.handle_interrupt(DEFER_INTERRUPTS) { log_event(event, data) }
+      @event_logger&.handle_event(event, data)
+    rescue Timeout::Error
+      raise
+    rescue StandardError
+      nil
     end
 
     # Publisher-owned snapshots do not share attribute rows or copyable values
@@ -1370,7 +1374,7 @@ class Context
       key = assignment.switchback_key
       return @assignment_cache[experiment_name.to_s] if key.nil?
 
-      key.include?(SWITCHBACK_KEY_SEPARATOR) ? @switchbacks.slots[key] : @assignment_cache[key]
+      key == experiment_name.to_s ? @assignment_cache[key] : @switchbacks.slots[key]
     end
 
     # A no-unit split assignment whose unit has since been set, that is not

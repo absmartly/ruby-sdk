@@ -253,6 +253,29 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
+    # A Timeout the logger starts and handles itself is the logger's own: publish sends the rest and
+    # returns normally, as the ordinary path does.
+    it "lets a logger handle its own Timeout during a split delivery notification" do
+      sent = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        next unless type == ContextEventLogger::EVENT_TYPE::PUBLISH
+
+        begin
+          Timeout.timeout(0.02) { sleep 0.3 }
+        rescue Timeout::Error
+          nil
+        end
+      end
+      context = split_publish_context(recording_publisher(sent, []))
+      context.instance_variable_set(:@event_logger, logger)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect { context.publish }.not_to raise_error
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.25
+      expect(sent.length).to eq(2)
+      expect(context.pending_count).to eq(0)
+    end
+
     # A key refill that fails part-way (here an unrelated key whose dup raises; Jervasion's case was a
     # Hash subclass whose default needs a key) keeps the copied cluster value, so the goal callback
     # can't change the later exposure's. A Hash subclass whose default needs a key is copied too.
@@ -454,6 +477,45 @@ module ContextSwitchbackReviewSpec
       context.set_attribute("city", "Porto")
       context.publish
       expect(units).to eq([UNIT_TYPE, UNIT_TYPE])
+    end
+
+    # The same holds for an overridden switchback's slots.
+    it "keeps an overridden switchback's exposure unit independent of earlier publisher edits" do
+      units = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        event.exposures&.each do |e|
+          units << e.unit.dup
+          e.unit.replace("changed") unless e.unit.frozen?
+        end
+        OpenStruct.new(success?: true)
+      end
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, attributes: { "city" => "Lisboa" },
+                                                     provider: provider, publisher: publisher, overrides: { "exp_sb" => 1 })
+      clock.now = ANCHOR + 10
+      context.treatment("exp_sb")
+      context.publish
+      clock.now = ANCHOR + HOUR + 10
+      context.treatment("exp_sb")
+      context.publish
+      expect(units).to eq([UNIT_TYPE, UNIT_TYPE])
+    end
+
+    # A switchback whose own name contains the period key separator still reads its bare-name slot (before
+    # the anchor) and its period slots, publishing as one with an ordinary name does.
+    it "serves a switchback whose name contains the key separator as an ordinary-named one" do
+      published = ["exp_sb", "exp\u001fsb"].map do |name|
+        publisher = SwitchbackSpecSupport::Publisher.new
+        context = create_context([switchback(1, name)], publisher: publisher)
+        clock.now = ANCHOR - 10
+        reads = [Timeout.timeout(2) { context.treatment(name) }, Timeout.timeout(2) { context.treatment(name) }]
+        clock.now = ANCHOR + 10
+        reads << Timeout.timeout(2) { context.treatment(name) } << Timeout.timeout(2) { context.treatment(name) }
+        context.publish
+        [reads, publisher.events.flat_map { |e| (e.exposures || []).map { |x| [x.variant, x.exposed_at] } }]
+      end
+      expect(published[1]).to eq(published[0])
+      expect(published[0][1].length).to eq(1)
     end
 
     # An unknown name equal to a period slot's internal key can't evict that slot: the switchback still
