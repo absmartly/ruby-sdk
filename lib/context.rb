@@ -561,24 +561,28 @@ class Context
           check_not_closed?
 
           unless assignment.exposed
-            assignment.exposed = true
-
             # A held-out experiment publishes no exposure of its own, unless an
             # override or rule chose its variant. The holdouts covering it then
             # expose once each, in id order, from the arms pinned when the
             # assignment was made (as in JS).
             if assignment.switchback
-              # A switchback the Collector records nothing for exposes nothing.
-              unless assignment.switchback_silent
-                # Queued with its attribution in one step, so a cancellation
-                # can't leave the exposure to be credited to a later cluster.
-                Thread.handle_interrupt(DEFER_INTERRUPTS) do
+              # The exposed marker, the exposure and its attribution are
+              # committed in one step, so a cancellation can't leave the slot
+              # marked exposed with nothing queued, or the exposure to be
+              # credited to a later cluster. A switchback the Collector records
+              # nothing for exposes nothing.
+              Thread.handle_interrupt(DEFER_INTERRUPTS) do
+                assignment.exposed = true
+                unless assignment.switchback_silent
                   exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
                   (@switchbacks.exposures ||= {}.compare_by_identity)[exposure] = assignment
                 end
               end
-            elsif !assignment.suppressed || assignment.overridden || assignment.rule_override
-              exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
+            else
+              assignment.exposed = true
+              if !assignment.suppressed || assignment.overridden || assignment.rule_override
+                exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
+              end
             end
             assignment.holdout_assignments&.each_with_index do |holdout_assignment, i|
               next if holdout_assignment.nil? || holdout_assignment.exposed
@@ -933,9 +937,10 @@ class Context
           # Predicates run under the caller's mask. Once inspection starts, a
           # raise leaves this request unclassified, not checked a second time.
           inspecting = true
-          verdict = publish_failed?(response)
-          failure = publish_failure(response, verdict) if verdict
-          failed = verdict
+          # Recorded in the statement that classifies, so a cancellation right
+          # after it still has the verdict for the ensure to apply.
+          failed = publish_failed?(response)
+          failure = publish_failure(response, failed) if failed
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
             remove_delivered(sent, members[i]) if !failed || drop_rejected
             recorded = true
@@ -944,11 +949,7 @@ class Context
           # A response received before cancellation still gets inspected, but
           # never under the queue mask. A known verdict is applied even when
           # cancellation lands between inspection and the queue transition.
-          unless response.equal?(NO_RESPONSE) || inspecting
-            verdict = publish_failed?(response)
-            publish_failure(response, verdict) if verdict
-            failed = verdict
-          end
+          failed = publish_failed?(response) unless response.equal?(NO_RESPONSE) || inspecting
           unless recorded || failed.equal?(NO_RESPONSE)
             Thread.handle_interrupt(DEFER_INTERRUPTS) do
               remove_delivered(sent, members[i]) if !failed || drop_rejected
@@ -1082,7 +1083,11 @@ class Context
       return response if response.is_a?(Exception)
       return verdict.first if verdict.is_a?(Array)
 
-      status = response.respond_to?(:status) ? response.status : "unknown"
+      status = begin
+        response.respond_to?(:status) ? response.status : "unknown"
+      rescue StandardError
+        "unknown"
+      end
       StandardError.new("Publish failed (status=#{status})")
     end
 
@@ -2219,6 +2224,12 @@ class Context
         copy.map! { |item| copy_attribute_value(item, copies, depth + 1) }
       elsif copy.is_a?(Hash)
         copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1) }
+        # A Hash copies only plain String keys; a mutable key of a String
+        # subclass would still be shared with the value it was copied from.
+        if copy.instance_of?(Hash) && !copy.compare_by_identity? &&
+           copy.each_key.any? { |key| key.is_a?(String) && !key.frozen? }
+          copy.transform_keys! { |key| key.is_a?(String) && !key.frozen? ? key.dup : key }
+        end
       end
       copy
     rescue StandardError

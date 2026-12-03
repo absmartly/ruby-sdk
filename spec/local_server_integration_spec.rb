@@ -142,6 +142,40 @@ RSpec.describe "Local server integration (real HTTP)" do
     expect(cities.call(goal_body)).to include("Faro")
   end
 
+  # Every timestamp on a real PUT is the event's epoch-millisecond clock reading (1.4.0 sent the
+  # context-creation time in seconds), and publishedAt is never before the latest queued event.
+  it "sends epoch-millisecond timestamps on a real PUT" do
+    server.context_body = JSON.generate(experiments: [{
+      id: 2, name: "exp_unit", unitType: "user_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
+      variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
+      trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "website" }]
+    }])
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
+    context_config = ContextConfig.create
+    context_config.set_unit("user_id", "123456789")
+    base = 1_767_225_600_000
+    now = base
+    allow(Process).to receive(:clock_gettime).and_call_original
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond) { now }
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    now = base + 123
+    context.set_attribute("tier", "gold")
+    now = base + 456
+    context.treatment("exp_unit")
+    now = base + 789
+    context.track("payment", { value: 99 })
+    # The clock steps back before the publish: publishedAt is clamped to the latest event.
+    now = base + 50
+    context.publish
+
+    body = JSON.parse(server.requests.find { |r| r[:method] == "PUT" }[:body])
+    expect(body["attributes"].map { |a| a["setAt"] }).to eq([base + 123])
+    expect(body["exposures"].map { |e| e["exposedAt"] }).to eq([base + 456])
+    expect(body["goals"].map { |g| g["achievedAt"] }).to eq([base + 789])
+    expect(body["publishedAt"]).to eq(base + 789)
+  end
+
   it "performs a real GET /context and PUT /context against a local server" do
     sdk = ABSmartly.new(
       server.base_url,

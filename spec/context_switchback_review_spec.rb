@@ -69,8 +69,9 @@ module ContextSwitchbackReviewSpec
     [0, -HOUR].each do |offset|
       it "does not reuse a slot from an interrupted installation after refresh (offset: #{offset})" do
         experiment = switchback(fullOnVariant: 1)
-        context = create_context([experiment], attributes: { "city" => "Faro" })
+        # The clock is set first, so the Faro row is visible to a pre-anchor read too.
         clock.now = ANCHOR + offset
+        context = create_context([experiment], attributes: { "city" => "Faro" })
         cancelled = Class.new(StandardError)
         allow(context).to receive(:retain_switchback_period).and_wrap_original do |original, *args|
           Thread.current.raise(cancelled)
@@ -82,6 +83,82 @@ module ContextSwitchbackReviewSpec
         expect(context.treatment("exp_sb")).to eq(0)
         expect(context.pending_count).to eq(0)
       end
+    end
+
+    # Posted asynchronously, as a Timeout is, when the given line of method is reached.
+    def interrupt_at_line(method, text, hit: 1)
+      source, start = Context.instance_method(method).source_location
+      lines = File.readlines(source)
+      line = (start...lines.length).find { |n| lines[n].strip == text } + 1
+      cancelled = Class.new(StandardError)
+      me = Thread.current
+      hits = 0
+      trace = TracePoint.new(:line) do |point|
+        next unless point.path == source && point.lineno == line && Thread.current.equal?(me)
+
+        hits += 1
+        next unless hits == hit
+
+        trace.disable
+        Thread.new { me.raise(cancelled) }.join
+      end
+      [trace, cancelled]
+    end
+
+    it "keeps an accepted split request dequeued when cancelled right after its classification" do
+      sent = []
+      context = split_publish_context(recording_publisher(sent))
+      trace, cancelled = interrupt_at_line(:publish_with_switchbacks, "failure = publish_failure(response, failed) if failed")
+      trace.enable { expect { context.publish }.to raise_error(cancelled) }
+      context.publish
+      expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
+      expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "never leaves a switchback slot exposed without its exposure when the read is cancelled" do
+      context = create_context([switchback])
+      clock.now = ANCHOR + 10
+      # The step that marks the slot exposed: an interrupt there must find either both the marker and
+      # the queued exposure, or neither.
+      trace, cancelled = interrupt_at_line(:claim_and_queue_exposure, "Thread.handle_interrupt(DEFER_INTERRUPTS) do")
+      trace.enable do
+        context.treatment("exp_sb")
+      rescue cancelled
+        nil
+      end
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
+    # A Hash keyed by a mutable String subclass: an earlier request's publisher renaming the key
+    # can't change the checked cluster of a later exposure request.
+    it "keeps nested cluster keys independent across planned requests" do
+      key_class = Class.new(String)
+      bodies = []
+      publisher = json_publisher(bodies)
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        if event.goals
+          event.attributes.each do |a|
+            next unless a.value.is_a?(Hash)
+
+            a.value.each_key { |k| k.replace("other") if k.is_a?(key_class) }
+          end
+        end
+        result
+      end
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", { key_class.new("city") => +"Lisboa" })
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.set_attribute("region", { "city" => +"Faro" })
+      context.track("goal")
+      context.publish
+      exposure_body = bodies.find { |b| b["exposures"] }
+      regions = exposure_body["attributes"].select { |a| a["name"] == "region" }.map { |a| a["value"] }
+      expect(regions.first).to eq("city" => "Lisboa")
     end
 
     it "rechecks the wire name of the superseded row before reusing it for another experiment" do
