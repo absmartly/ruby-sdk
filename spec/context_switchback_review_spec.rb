@@ -108,7 +108,8 @@ module ContextSwitchbackReviewSpec
     it "keeps an accepted split request dequeued when cancelled right after its classification" do
       sent = []
       context = split_publish_context(recording_publisher(sent))
-      trace, cancelled = interrupt_at_line(:publish_with_switchbacks, "failure = publish_failure(response, failed) if failed")
+      trace, cancelled = interrupt_at_line(:publish_with_switchbacks,
+                                           "failure = publish_failure(response, failed, tolerate_status: true) if failed")
       trace.enable { expect { context.publish }.to raise_error(cancelled) }
       context.publish
       expect(sent.flat_map { |_, goals| goals || [] }).to eq(["goal"])
@@ -129,6 +130,61 @@ module ContextSwitchbackReviewSpec
       end
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
       expect(context.pending_count).to eq(1)
+    end
+
+    # A Hash subclass and an identity-compared Hash, whose keys dup doesn't copy: an earlier
+    # request's publisher renaming the key can't change a later exposure request.
+    { "a Hash subclass" => -> { Class.new(Hash).new }, "an identity-compared Hash" => -> { {}.compare_by_identity } }
+      .each do |kind, build|
+        it "keeps nested cluster keys of #{kind} independent across planned requests" do
+          bodies = []
+          publisher = json_publisher(bodies)
+          allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+            result = original.call(c, event)
+            if event.goals
+              event.attributes.each do |a|
+                a.value.each_key { |k| k.replace("other") unless k.frozen? } if a.value.is_a?(Hash)
+              end
+            end
+            result
+          end
+          context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                                   attributes: {}, publisher: publisher)
+          clock.now = ANCHOR + 10
+          region = build.call
+          # A String subclass key: a Hash (or subclass) copies only plain String keys itself.
+          region[Class.new(String).new("city")] = +"Lisboa"
+          context.set_attribute("region", region)
+          expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+          context.set_attribute("region", { "city" => +"Faro" })
+          context.track("goal")
+          context.publish
+          exposure_body = bodies.find { |b| b["exposures"] }
+          regions = exposure_body["attributes"].select { |a| a["name"] == "region" }.map { |a| a["value"] }
+          expect(regions.first).to eq("city" => "Lisboa")
+        end
+      end
+
+    # Each exposure's name is the SDK's own: request 1's publisher renaming it changes neither request 2
+    # nor the caller's String.
+    it "keeps exposure names independent across planned requests" do
+      names = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        names << event.exposures.map { |e| e.name.dup } if event.exposures
+        event.exposures&.each { |e| e.name.replace("renamed") unless e.name.frozen? }
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback, switchback(2, "exp_two")], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      first = +"exp_sb"
+      context.treatment(first)
+      context.set_attribute("city", "Faro")
+      context.treatment(+"exp_two")
+      context.publish
+      expect(names.flatten.sort).to eq(%w[exp_sb exp_two])
+      expect(first).to eq("exp_sb")
     end
 
     # A Hash keyed by a mutable String subclass: an earlier request's publisher renaming the key
@@ -2592,6 +2648,17 @@ module ContextSwitchbackReviewSpec
         end
         expect(checks).to eq(1)
       end
+    end
+
+    # Without switchbacks, a rejected response whose status accessor raises fails publish as in 1.4.0.
+    it "raises a status accessor error from an ordinary rejected publish" do
+      response = Object.new
+      response.define_singleton_method(:success?) { false }
+      response.define_singleton_method(:status) { raise ArgumentError, "no status" }
+      context = create_context([unit_experiment(2, "exp_unit")], publisher: recording_publisher([], [response]))
+      context.track("goal")
+      expect { context.publish }.to raise_error(ArgumentError, "no status")
+      expect(context.pending_count).to eq(1)
     end
   end
 end

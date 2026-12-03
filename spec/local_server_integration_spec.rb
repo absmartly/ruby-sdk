@@ -169,11 +169,21 @@ RSpec.describe "Local server integration (real HTTP)" do
     now = base + 50
     context.publish
 
-    body = JSON.parse(server.requests.find { |r| r[:method] == "PUT" }[:body])
+    # A second publish with the clock moving forward: publishedAt is the clock's own reading.
+    now = base + 900
+    context.track("refund")
+    now = base + 950
+    context.publish
+
+    bodies = server.requests.select { |r| r[:method] == "PUT" }.map { |r| JSON.parse(r[:body]) }
+    expect(bodies.length).to eq(2)
+    body = bodies.first
     expect(body["attributes"].map { |a| a["setAt"] }).to eq([base + 123])
     expect(body["exposures"].map { |e| e["exposedAt"] }).to eq([base + 456])
     expect(body["goals"].map { |g| g["achievedAt"] }).to eq([base + 789])
     expect(body["publishedAt"]).to eq(base + 789)
+    expect(bodies.last["goals"].map { |g| g["achievedAt"] }).to eq([base + 900])
+    expect(bodies.last["publishedAt"]).to eq(base + 950)
   end
 
   it "performs a real GET /context and PUT /context against a local server" do

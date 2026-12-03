@@ -940,7 +940,7 @@ class Context
           # Recorded in the statement that classifies, so a cancellation right
           # after it still has the verdict for the ensure to apply.
           failed = publish_failed?(response)
-          failure = publish_failure(response, failed) if failed
+          failure = publish_failure(response, failed, tolerate_status: true) if failed
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
             remove_delivered(sent, members[i]) if !failed || drop_rejected
             recorded = true
@@ -1079,13 +1079,18 @@ class Context
       copy.equal?(name) || (copy.is_a?(String) && SAME_TEXT.bind_call(copy, name))
     end
 
-    def publish_failure(response, verdict)
+    # The failure a rejected response reports. With tolerate_status (the
+    # switchback path, which has already dequeued by its verdict), a status
+    # accessor that raises reports "unknown" instead of failing the publish.
+    def publish_failure(response, verdict, tolerate_status: false)
       return response if response.is_a?(Exception)
       return verdict.first if verdict.is_a?(Array)
 
       status = begin
         response.respond_to?(:status) ? response.status : "unknown"
       rescue StandardError
+        raise unless tolerate_status
+
         "unknown"
       end
       StandardError.new("Publish failed (status=#{status})")
@@ -1200,7 +1205,9 @@ class Context
     def enqueue_exposure(name, assignment, exposed_at)
       exposure = Exposure.new
       exposure.id = assignment.id || 0
-      exposure.name = name
+      # Frozen copy, so a publisher can't rename it for a later request of a
+      # split publish (or the caller's own String).
+      exposure.name = name.is_a?(String) && !name.frozen? ? name.dup.freeze : name
       exposure.unit = assignment.unit_type
       exposure.variant = assignment.variant
       exposure.exposed_at = exposed_at
@@ -2224,10 +2231,10 @@ class Context
         copy.map! { |item| copy_attribute_value(item, copies, depth + 1) }
       elsif copy.is_a?(Hash)
         copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1) }
-        # A Hash copies only plain String keys; a mutable key of a String
-        # subclass would still be shared with the value it was copied from.
-        if copy.instance_of?(Hash) && !copy.compare_by_identity? &&
-           copy.each_key.any? { |key| key.is_a?(String) && !key.frozen? }
+        # dup shares mutable keys a Hash doesn't copy itself (those of a
+        # String subclass, or of an identity-compared Hash); transform_keys!
+        # keeps the subclass, identity comparison and default proc.
+        if copy.each_key.any? { |key| key.is_a?(String) && !key.frozen? }
           copy.transform_keys! { |key| key.is_a?(String) && !key.frozen? ? key.dup : key }
         end
       end
