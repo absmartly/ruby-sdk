@@ -459,13 +459,17 @@ module ContextSwitchbackReviewSpec
     # An unknown name equal to a period slot's internal key can't evict that slot: the switchback still
     # exposes once in the period.
     it "keeps a live switchback period slot when an unknown name matching its key is looked up" do
-      context = create_context([switchback])
+      publisher = SwitchbackSpecSupport::Publisher.new
+      context = create_context([switchback], publisher: publisher)
       clock.now = ANCHOR + 10
       context.treatment("exp_sb")
-      expect(context.pending_count).to eq(1)
       expect(context.peek_treatment("exp_sb\u001f0")).to eq(0)
+      # An unknown name exposes control once, as in 1.4.0; the period slot is untouched.
+      expect(context.treatment("exp_sb\u001f0")).to eq(0)
       context.treatment("exp_sb")
-      expect(context.pending_count).to eq(1)
+      context.publish
+      names = publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }
+      expect(names.sort).to eq(["exp_sb", "exp_sb\u001f0"])
     end
 
     # An ordinary exposure keeps the name it was read with, as in 1.4.0: a custom publisher may edit it.

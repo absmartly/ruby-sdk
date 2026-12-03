@@ -923,7 +923,7 @@ module ContextSwitchbackClusterSpec
       context.set_attribute("tier", tier)
       context.set_attribute("city", +"Lisboa")
       context.treatment("exp_sb")
-      snapshot = context.send(:assignment_cache).values.find(&:switchback).serving_attributes
+      snapshot = context.send(:switchback_slots).values.find(&:switchback).serving_attributes
       expect(snapshot[0].value).to equal(tier)
       expect(snapshot[1].value).not_to equal(context.send(:attributes)[1].value)
     end

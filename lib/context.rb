@@ -33,9 +33,10 @@ class Context
   VARIABLE_WALK_ATTEMPTS = 3
   private_constant :VARIABLE_WALK_ATTEMPTS
   SWITCHBACK = "switchback"
-  # A switchback period slot's cache key: a Struct, so it never equals the
-  # String key of an ordinary (or unknown) experiment name.
-  SwitchbackSlotKey = Struct.new(:name, :period)
+  # Joins a switchback's name and period index in its period slot's key in
+  # the switchback state's slots, a cache of its own, so no experiment name can collide
+  # with (and evict) a period slot.
+  SWITCHBACK_KEY_SEPARATOR = "\u001f"
   SWITCHBACK_RETAINED_PERIODS = 2
   # The Collector's anchor bounds: hour aligned, in [0, 10000-01-01T00:00:00Z).
   SWITCHBACK_ANCHOR_ALIGNMENT_MS = 3_600_000
@@ -44,10 +45,11 @@ class Context
   SwitchbackEpoch = Struct.new(:generation, :periods)
   # A context's switchback state, created when the first switchback is
   # installed, so contexts without switchbacks carry none of it: the epochs by
-  # experiment name, the last generation handed out, and the queued
-  # switchback exposures with the slot each was served from (exposures is
-  # guarded by @queue_mutex, the rest by @assignment_mutex).
-  SwitchbackState = Struct.new(:epochs, :generation, :exposures)
+  # experiment name, the last generation handed out, the queued switchback
+  # exposures with the slot each was served from, and the period slots by
+  # period key (exposures is guarded by @queue_mutex, the rest by
+  # @assignment_mutex).
+  SwitchbackState = Struct.new(:epochs, :generation, :exposures, :slots)
   # A switchback experiment's linked unit types and cluster attribute paths
   # (nil on the legacy path), their root attribute names, the cache
   # generation and the schedule identity.
@@ -66,7 +68,7 @@ class Context
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
   SAME_TEXT = String.instance_method(:eql?)
-  private_constant :SWITCHBACK, :SwitchbackSlotKey, :SWITCHBACK_RETAINED_PERIODS,
+  private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
                    :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
@@ -529,7 +531,7 @@ class Context
                   # (a failed exposure left it cached): resolved again. A
                   # direct queue_exposure call queues what it is given.
                   elsif experiment_name.nil? ||
-                        (@assignment_cache[assignment.switchback_key || experiment_name.to_s].equal?(assignment) &&
+                        (cached_slot(assignment, experiment_name).equal?(assignment) &&
                          !unit_now_set?(assignment))
                     @exposing[assignment] = Thread.current
                     claimed = true
@@ -1346,17 +1348,29 @@ class Context
     def invalidate_assignments_missing_unit(unit_type)
       @assignment_mutex.synchronize do
         exposing = @queue_mutex.synchronize { @exposing.dup }
-        @assignment_cache.delete_if do |_name, assignment|
-          # A switchback resolved before any linked unit was set is resolved
-          # again; unless overridden it published nothing, so even an exposed one.
-          if assignment.switchback && assignment.serving.status == Absmartly::Switchback::Serving::ABSENT
-            next !assignment.overridden || !assignment.exposed
-          end
-
-          assignment.unit_type.to_s == unit_type && !assignment.exposed && missing_unit?(assignment) &&
-            !exposing.key?(assignment)
-        end
+        @assignment_cache.delete_if { |_name, assignment| stale_for_unit?(assignment, unit_type, exposing) }
+        @switchbacks&.slots&.delete_if { |_key, assignment| stale_for_unit?(assignment, unit_type, exposing) }
       end
+    end
+
+    def stale_for_unit?(assignment, unit_type, exposing)
+      # A switchback resolved before any linked unit was set is resolved
+      # again; unless overridden it published nothing, so even an exposed one.
+      if assignment.switchback && assignment.serving.status == Absmartly::Switchback::Serving::ABSENT
+        return !assignment.overridden || !assignment.exposed
+      end
+
+      assignment.unit_type.to_s == unit_type && !assignment.exposed && missing_unit?(assignment) &&
+        !exposing.key?(assignment)
+    end
+
+    # The cached slot an assignment was read from: a switchback period slot
+    # from the switchback state's slots, anything else from @assignment_cache.
+    def cached_slot(assignment, experiment_name)
+      key = assignment.switchback_key
+      return @assignment_cache[experiment_name.to_s] if key.nil?
+
+      key.include?(SWITCHBACK_KEY_SEPARATOR) ? @switchbacks.slots[key] : @assignment_cache[key]
     end
 
     # A no-unit split assignment whose unit has since been set, that is not
@@ -2136,7 +2150,7 @@ class Context
 
       # Set before the state, and kept once a switchback was installed: its
       # epochs must still be dropped.
-      @switchbacks ||= SwitchbackState.new({}, 0, nil)
+      @switchbacks ||= SwitchbackState.new({}, 0, nil, {})
       assign_switchback_generations(state.index, @state.index)
     end
 
@@ -2357,8 +2371,8 @@ class Context
       drop_switchback_epoch(name) if !epoch.nil? && epoch.generation != entry.switchback.generation
 
       period = switchback_period(entry, now)
-      cache_key = period.nil? ? name : SwitchbackSlotKey.new(name, period).freeze
-      cached = @assignment_cache[cache_key]
+      cache_key = period.nil? ? name : "#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"
+      cached = (period.nil? ? @assignment_cache : @switchbacks.slots)[cache_key]
       cached = nil unless cached.nil? || cached.switchback
       return cached if !cached.nil? && switchback_assignment_current?(cached, entry, custom, override)
 
@@ -2407,7 +2421,7 @@ class Context
 
       assignment.switchback_key = cache_key
       Thread.handle_interrupt(DEFER_INTERRUPTS) do
-        @assignment_cache[cache_key] = assignment
+        (period.nil? ? @assignment_cache : @switchbacks.slots)[cache_key] = assignment
         retain_switchback_period(name, entry, period)
       end
       assignment
@@ -2511,7 +2525,7 @@ class Context
       epoch = @switchbacks.epochs[name]
       return if epoch.nil?
 
-      epoch.periods.each { |period| @assignment_cache.delete(SwitchbackSlotKey.new(name, period)) }
+      epoch.periods.each { |period| @switchbacks.slots.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}") }
       @assignment_cache.delete(name)
       # Keep the epoch until every slot is gone so cancellation can be retried.
       @switchbacks.epochs.delete(name)
@@ -2527,8 +2541,13 @@ class Context
       return if epoch.periods.length <= SWITCHBACK_RETAINED_PERIODS
 
       evicted = epoch.periods[0] == period ? epoch.periods[1] : epoch.periods[0]
-      @assignment_cache.delete(SwitchbackSlotKey.new(name, evicted))
+      @switchbacks.slots.delete("#{name}#{SWITCHBACK_KEY_SEPARATOR}#{evicted}")
       epoch.periods.delete(evicted)
+    end
+
+    # Test seam: the switchback period slots (empty without switchbacks).
+    def switchback_slots
+      @switchbacks&.slots || {}
     end
 
     # Test seam: the cached slot of a switchback at the clock's current reading.
@@ -2536,7 +2555,7 @@ class Context
       @assignment_mutex.synchronize do
         entry = experiment(name)
         period = entry.nil? || !entry.switchback ? nil : switchback_period(entry, now_millis)
-        @assignment_cache[period.nil? ? name : SwitchbackSlotKey.new(name, period)]
+        period.nil? ? @assignment_cache[name] : @switchbacks.slots["#{name}#{SWITCHBACK_KEY_SEPARATOR}#{period}"]
       end
     end
 

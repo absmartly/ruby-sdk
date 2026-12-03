@@ -792,7 +792,7 @@ module ContextSwitchbackSpec
         clock.now = ANCHOR + i * HOUR
         context.treatment("exp_sb")
       end
-      expect(context.send(:assignment_cache).size).to eq(2)
+      expect(context.send(:switchback_slots).size).to eq(2)
       expect(context.pending_count).to eq(50)
     end
 
