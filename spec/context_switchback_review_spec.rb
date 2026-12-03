@@ -86,10 +86,10 @@ module ContextSwitchbackReviewSpec
     end
 
     # Posted asynchronously, as a Timeout is, when the given line of method is reached.
-    def interrupt_at_line(method, text, hit: 1)
+    def interrupt_at_line(method, text, hit: 1, occurrence: 1)
       source, start = Context.instance_method(method).source_location
       lines = File.readlines(source)
-      line = (start...lines.length).find { |n| lines[n].strip == text } + 1
+      line = (start...lines.length).select { |n| lines[n].strip == text }[occurrence - 1] + 1
       cancelled = Class.new(StandardError)
       me = Thread.current
       hits = 0
@@ -164,6 +164,59 @@ module ContextSwitchbackReviewSpec
           expect(regions.first).to eq("city" => "Lisboa")
         end
       end
+
+    # An ordinary read cancelled while it commits its exposure (a Timeout, Thread#raise) never leaves the
+    # assignment marked exposed with nothing queued: the retry queues it, once. 1.4.0 lost it. The
+    # interrupt lands as the experiment's own exposure (1st) or its covered holdout's (2nd) is built,
+    # after the exposed marker was set.
+    { "its own exposure" => 1, "a covered holdout's exposure" => 2 }.each do |where, hit|
+      it "keeps an ordinary exposure when the read is cancelled at #{where}" do
+        experiment = unit_experiment(2, "exp_unit")
+        holdout = experiment.merge(id: 11, name: "holdout_a", split: [0.0, 1.0], holdoutType: "full")
+        json = JSON.generate(experiments: [experiment.merge(holdoutIds: [11])], holdouts: [holdout])
+        data = DefaultContextDataDeserializer.new.deserialize(json, 0, json.length)
+        publisher = SwitchbackSpecSupport::Publisher.new
+        context = build_context(data, units: { UNIT_TYPE => UID }, attributes: {}, provider: provider,
+                                      publisher: publisher)
+        source, start = Context.instance_method(:enqueue_exposure).source_location
+        cancelled = Class.new(StandardError)
+        me = Thread.current
+        hits = 0
+        trace = TracePoint.new(:line) do |point|
+          next unless point.path == source && point.lineno == start + 1 && Thread.current.equal?(me)
+
+          hits += 1
+          next unless hits == hit
+
+          trace.disable
+          Thread.new { me.raise(cancelled) }.join
+        end
+        variant = nil
+        trace.enable do
+          variant = context.treatment("exp_unit")
+        rescue cancelled
+          nil
+        end
+        expect(context.treatment("exp_unit")).to eq(variant || context.peek_treatment("exp_unit"))
+        context.publish
+        names = publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }
+        expect(names.sort).to eq(%w[exp_unit holdout_a])
+      end
+    end
+
+    # Identity keys of equal text stay distinct entries in the copy, and none is shared.
+    it "copies identity-compared Hash keys of equal text without merging or sharing them" do
+      first = +"city"
+      second = +"city"
+      region = {}.compare_by_identity
+      region[first] = +"Lisboa"
+      region[second] = +"Faro"
+      copy = Context.allocate.send(:copy_attribute_value, region)
+      expect(copy.compare_by_identity?).to be(true)
+      expect(copy.size).to eq(2)
+      expect(copy.values.sort).to eq(%w[Faro Lisboa])
+      expect(copy.keys.none? { |k| k.equal?(first) || k.equal?(second) }).to be(true)
+    end
 
     # Each exposure's name is the SDK's own: request 1's publisher renaming it changes neither request 2
     # nor the caller's String.

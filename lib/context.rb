@@ -560,35 +560,33 @@ class Context
           # sealed the queue and be stranded.
           check_not_closed?
 
+          # The exposed markers, the exposures and a switchback's attribution
+          # are committed in one step, so a cancellation (Timeout,
+          # Thread#raise) can't leave an assignment marked exposed with
+          # nothing queued, or an exposure to be credited to a later cluster.
           unless assignment.exposed
-            # A held-out experiment publishes no exposure of its own, unless an
-            # override or rule chose its variant. The holdouts covering it then
-            # expose once each, in id order, from the arms pinned when the
-            # assignment was made (as in JS).
-            if assignment.switchback
-              # The exposed marker, the exposure and its attribution are
-              # committed in one step, so a cancellation can't leave the slot
-              # marked exposed with nothing queued, or the exposure to be
-              # credited to a later cluster. A switchback the Collector records
-              # nothing for exposes nothing.
-              Thread.handle_interrupt(DEFER_INTERRUPTS) do
-                assignment.exposed = true
+            Thread.handle_interrupt(DEFER_INTERRUPTS) do
+              assignment.exposed = true
+
+              # A held-out experiment publishes no exposure of its own, unless
+              # an override or rule chose its variant. The holdouts covering
+              # it then expose once each, in id order, from the arms pinned
+              # when the assignment was made (as in JS). A switchback the
+              # Collector records nothing for exposes nothing.
+              if assignment.switchback
                 unless assignment.switchback_silent
                   exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
                   (@switchbacks.exposures ||= {}.compare_by_identity)[exposure] = assignment
                 end
-              end
-            else
-              assignment.exposed = true
-              if !assignment.suppressed || assignment.overridden || assignment.rule_override
+              elsif !assignment.suppressed || assignment.overridden || assignment.rule_override
                 exposure = enqueue_exposure(assignment.name, assignment, exposed_at)
               end
-            end
-            assignment.holdout_assignments&.each_with_index do |holdout_assignment, i|
-              next if holdout_assignment.nil? || holdout_assignment.exposed
+              assignment.holdout_assignments&.each_with_index do |holdout_assignment, i|
+                next if holdout_assignment.nil? || holdout_assignment.exposed
 
-              holdout_assignment.exposed = true
-              (holdout_exposures ||= []) << enqueue_exposure(assignment.holdouts[i].name, holdout_assignment, exposed_at)
+                holdout_assignment.exposed = true
+                (holdout_exposures ||= []) << enqueue_exposure(assignment.holdouts[i].name, holdout_assignment, exposed_at)
+              end
             end
           end
         end
@@ -2232,15 +2230,24 @@ class Context
       elsif copy.is_a?(Hash)
         copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1) }
         # dup shares mutable keys a Hash doesn't copy itself (those of a
-        # String subclass, or of an identity-compared Hash); transform_keys!
-        # keeps the subclass, identity comparison and default proc.
-        if copy.each_key.any? { |key| key.is_a?(String) && !key.frozen? }
-          copy.transform_keys! { |key| key.is_a?(String) && !key.frozen? ? key.dup : key }
-        end
+        # String subclass, or of an identity-compared Hash). The copy is
+        # refilled from a fresh table with copied keys (transform_keys! can
+        # merge or duplicate identity keys of equal text), keeping its class,
+        # identity comparison and default.
+        copy_hash_keys(copy) if copy.each_key.any? { |key| key.is_a?(String) && !key.frozen? }
       end
       copy
     rescue StandardError
       copies[value] = value
+    end
+
+    def copy_hash_keys(hash)
+      fresh = hash.compare_by_identity? ? {}.compare_by_identity : {}
+      hash.each_pair { |key, item| fresh[key.is_a?(String) && !key.frozen? ? key.dup : key] = item }
+      default_proc = hash.default_proc
+      default = hash.default
+      hash.replace(fresh)
+      default_proc.nil? ? hash.default = default : hash.default_proc = default_proc
     end
 
     # An attribute name as the published JSON writes it (UTF-8 text, so a
