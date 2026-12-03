@@ -256,10 +256,20 @@ module ContextSwitchbackReviewSpec
     # A key refill that fails part-way (here an unrelated key whose dup raises; Jervasion's case was a
     # Hash subclass whose default needs a key) keeps the copied cluster value, so the goal callback
     # can't change the later exposure's. A Hash subclass whose default needs a key is copied too.
+    # Subclasses overriding the Hash methods the copy uses (each_pair, each_key, replace, default_proc)
+    # don't change it: the copy calls Hash's own.
     [
       ["an unrelated key whose dup raises", Hash, Class.new(String) { define_method(:dup) { raise "no dup" } }],
       ["a Hash subclass whose default needs a key",
-       Class.new(Hash) { define_method(:default) { |key| super(key) } }, Class.new(String)]
+       Class.new(Hash) { define_method(:default) { |key| super(key) } }, Class.new(String)],
+      ["a Hash subclass whose each_pair yields nothing",
+       Class.new(Hash) { define_method(:each_pair) { |&_block| self } }, Class.new(String)],
+      ["a Hash subclass whose each_key yields nothing",
+       Class.new(Hash) { define_method(:each_key) { |&_block| [].each } }, Class.new(String)],
+      ["a Hash subclass whose replace raises",
+       Class.new(Hash) { define_method(:replace) { |_other| raise "no replace" } }, Class.new(String)],
+      ["a Hash subclass whose default_proc raises",
+       Class.new(Hash) { define_method(:default_proc) { raise "no default_proc" } }, Class.new(String)]
     ].each do |label, region_class, other_key_class|
       it "keeps copied cluster values when copying the keys meets #{label}" do
         bodies = []
@@ -317,7 +327,10 @@ module ContextSwitchbackReviewSpec
       name.replace("other")
       context.treatment("exp_sb")
       context.publish
-      expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_sb"])
+      names = publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }
+      expect(names).to eq(["exp_sb"])
+      # Frozen, as the CHANGELOG states, so no publisher can rename it for another request.
+      expect(names.first).to be_frozen
     end
 
     # Two requests of one split publish for the same experiment, in adjacent periods: a publisher
@@ -421,6 +434,27 @@ module ContextSwitchbackReviewSpec
       helper = Context.allocate
       expect(helper.send(:copy_attribute_value, with_default)[:other]).to eq(:missing)
       expect(helper.send(:copy_attribute_value, with_proc)[:other]).to eq("default other")
+    end
+
+    # A subclass overriding the Hash methods the key copy uses still gets its own keys, with its default:
+    # the copy calls Hash's own each_key, each_pair, default, default_proc and replace.
+    {
+      "each_key" => -> { Class.new(Hash) { define_method(:each_key) { |&_block| [].each } } },
+      "each_pair" => -> { Class.new(Hash) { define_method(:each_pair) { |&_block| self } } },
+      "default" => -> { Class.new(Hash) { define_method(:default) { |key| super(key) } } },
+      "default_proc" => -> { Class.new(Hash) { define_method(:default_proc) { raise "no default_proc" } } },
+      "replace" => -> { Class.new(Hash) { define_method(:replace) { |_other| raise "no replace" } } }
+    }.each do |method, build|
+      it "gives a Hash subclass overriding #{method} its own keys in the copy" do
+        key = Class.new(String).new("city")
+        region = build.call.new(:missing)
+        Hash.instance_method(:store).bind_call(region, key, +"Lisboa")
+        copy = Context.allocate.send(:copy_attribute_value, region)
+        copied_key = Hash.instance_method(:keys).bind_call(copy).first
+        expect(copied_key).to eq("city")
+        expect(copied_key).not_to equal(key)
+        expect(Hash.instance_method(:default).bind_call(copy)).to eq(:missing)
+      end
     end
 
     # Identity keys of equal text stay distinct entries in the copy, and none is shared.

@@ -2265,7 +2265,11 @@ class Context
     # break the copy. If it fails anyway, the copy keeps its copied values
     # with the keys it had, rather than the caller's Hash being shared.
     def copy_hash_keys(hash)
-      return unless HASH_EACH_KEY.bind_call(hash).any? { |key| key.is_a?(String) && !key.frozen? }
+      # With a block: without one, Hash#each_key's enumerator dispatches to
+      # the subclass's own each_key.
+      mutable = false
+      HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= key.is_a?(String) && !key.frozen? }
+      return unless mutable
 
       fresh = hash.compare_by_identity? ? {}.compare_by_identity : {}
       HASH_EACH_PAIR.bind_call(hash) { |key, item| fresh[key.is_a?(String) && !key.frozen? ? key.dup : key] = item }
