@@ -613,6 +613,16 @@ module ContextSwitchbackReviewSpec
         .to eq("city" => "Lisboa", "internal" => "Porto")
     end
 
+    it "isolates a frozen plain String key with a mutable singleton to_s" do
+      text = +"city"
+      key = +"city"
+      key.define_singleton_method(:to_s) { text }
+      key.freeze
+      copy = context_for_copy.send(:copy_attribute_value, { key => 1 })
+      text.replace("town")
+      expect(copy.to_json).to eq("{\"city\":1}")
+    end
+
     it "isolates a frozen String subclass key whose to_s text can change" do
       text = +"city"
       key = Class.new(String) { define_method(:to_s) { text } }.new("city").freeze
@@ -699,8 +709,8 @@ module ContextSwitchbackReviewSpec
       end
       region = region_class.new
       region["city"] = +"Lisboa"
-      region[key.new("unrelated")] = +"Porto"
-      region[key.new("also-unrelated")] = +"Braga"
+      region[key.new("same")] = +"Porto"
+      region[key.new("same")] = +"Braga"
       bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
                                attributes: {}, publisher: json_publisher(bodies))

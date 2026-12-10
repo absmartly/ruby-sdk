@@ -187,6 +187,20 @@ RSpec.describe "Local server integration (real HTTP)" do
     expect(bodies.last["publishedAt"]).to eq(base + 950)
   end
 
+  it "sends the UTF-16 UID's normalized hash on a real PUT" do
+    utf8 = [0x63, 0x61, 0x66, 0xe9].pack("U*")
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
+    context_config = ContextConfig.create
+    context_config.set_unit("user_id", utf8.encode("UTF-16LE"))
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    context.track("payment", { value: 99 })
+    context.publish
+
+    body = JSON.parse(server.requests.find { |r| r[:method] == "PUT" }[:body])
+    expect(body["units"]).to eq([{ "type" => "user_id", "uid" => "BxF_5KHr1USWXcGVcxg9og" }])
+  end
+
   it "sends a Float UID's toFixed(0) hash on a real PUT" do
     sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
     context_config = ContextConfig.create

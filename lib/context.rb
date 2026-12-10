@@ -1039,6 +1039,8 @@ class Context
 
     def materialize_wire_field(value, field)
       Absmartly::Switchback.attribute_json(value, field)
+    rescue Timeout::Error
+      raise
     rescue StandardError
       value
     end
@@ -2368,8 +2370,11 @@ class Context
     private_constant :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS
 
     def mutable_string_key?(key)
-      OBJECT_IS_A.bind_call(key, String) &&
-        (!OBJECT_FROZEN.bind_call(key) || !OBJECT_CLASS.bind_call(key).equal?(String))
+      return false unless OBJECT_IS_A.bind_call(key, String)
+      return true unless OBJECT_FROZEN.bind_call(key)
+      return true unless OBJECT_CLASS.bind_call(key).equal?(String)
+
+      key.method(:to_s).owner != String.instance_method(:to_s).owner
     end
 
     def copy_hash_key(key)
