@@ -677,6 +677,21 @@ module ContextSwitchbackReviewSpec
       expect(region.keys.map(&:to_s)).to eq(%w[city unrelated unrelated])
     end
 
+    it "keeps the class and default of a Hash whose copied keys need an identity-compared table" do
+      key = Class.new(String) do
+        define_method(:hash) { object_id }
+        define_method(:eql?) { |other| equal?(other) }
+      end
+      original = Class.new(Hash).new { |_h, k| "default #{k}" }
+      original[key.new("zone")] = 1
+      original[key.new("zone")] = 2
+      copy = context_for_copy.send(:copy_attribute_value, original)
+      expect(copy.class).to eq(original.class)
+      expect(copy.compare_by_identity?).to be(true)
+      expect(copy[:missing]).to eq("default missing")
+      expect(copy.to_json).to eq(original.to_json)
+    end
+
     it "copies a key's JSON text without freezing or sharing the key's own to_s" do
       text = +"zone"
       key = Class.new(String) { define_method(:to_s) { text } }.new("other")
