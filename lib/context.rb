@@ -2340,31 +2340,21 @@ class Context
 
     COPY_HASH_KEY_FAILED = Object.new.freeze
 
-    # A frozen copy of a Hash key the serializer writes as other text: the
-    # key's own text, so it collides with the copy's other keys exactly as
-    # the original did (a plain String of its JSON text could merge two
-    # distinct fields), written to JSON as the original was.
+    # A frozen copy of a String subclass Hash key: the key's own text and
+    # eql? (a Hash hashes a String key by its text, whatever its class), so
+    # it collides with and is found by the copy's other keys and lookups
+    # exactly as the original was (a plain String of its JSON text could
+    # merge two distinct fields), written to JSON as the original was.
     class CopiedKey < String
-      STRING_HASH = String.instance_method(:hash)
-      STRING_EQL = String.instance_method(:eql?)
-
-      def initialize(text, json_text, original, identity)
-        super(text)
+      def initialize(original, json_text)
+        super(original)
         @json_text = json_text.freeze
-        @original_hash = original.hash if identity
-        @original_eql = original.method(:eql?) if identity
-        @identity = identity
+        @original_eql = original.method(:eql?)
         freeze
       end
 
-      def hash
-        @identity ? @original_hash : STRING_HASH.bind_call(@json_text)
-      end
-
       def eql?(other)
-        return @original_eql.call(other) if @identity
-
-        STRING_EQL.bind_call(@json_text, other.to_s)
+        @original_eql.call(other)
       rescue StandardError
         false
       end
@@ -2395,7 +2385,7 @@ class Context
       return COPY_HASH_KEY_FAILED unless OBJECT_IS_A.bind_call(json_text, String)
       return String.new(json_text) if OBJECT_CLASS.bind_call(key).equal?(String) && !identity
 
-      CopiedKey.new(key, String.new(json_text), key, true)
+      CopiedKey.new(key, String.new(json_text))
     rescue Timeout::Error
       raise
     rescue StandardError

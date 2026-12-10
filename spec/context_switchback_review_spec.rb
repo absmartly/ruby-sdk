@@ -666,6 +666,28 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    # Every lookup finds in the copy what it found in the original, except the original key object under
+    # identity-only eql? (the copy never shares that key).
+    [
+      ["eql? by identity", proc { |other| equal?(other) }, false],
+      ["eql? by to_s", proc { |other| other.to_s == "zone" }, true],
+      ["String's own eql?", nil, true]
+    ].each do |label, eql, by_original_key|
+      it "keeps lookups of a copied key with #{label} as the original's" do
+        key = Class.new(String) do
+          define_method(:eql?, &eql) if eql
+          define_method(:to_s) { "zone" }
+        end.new("internal")
+        original = { key => +"Lisboa" }
+        copy = context_for_copy.send(:copy_attribute_value, original)
+        expect(copy[copy.keys.first]).to eq("Lisboa")
+        %w[city internal zone].each { |text| expect(copy[text]).to eq(original[text]) }
+        expect(copy[key]).to eq(by_original_key ? original[key] : nil)
+        expect(copy.to_json).to eq(original.to_json)
+        expect(copy.keys.first).not_to equal(key)
+      end
+    end
+
     it "keeps a custom Hash serializer's ordinary lookup when copied keys would merge" do
       region_class = Class.new(Hash) do
         define_method(:to_json) { |_opts = nil| { "city" => self["city"] }.to_json }
