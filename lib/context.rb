@@ -2301,9 +2301,7 @@ class Context
     HASH_REPLACE = Hash.instance_method(:replace)
     HASH_CLEAR = Hash.instance_method(:clear)
     HASH_STORE = Hash.instance_method(:store)
-    HASH_COMPARE_BY_IDENTITY = Hash.instance_method(:compare_by_identity?)
-    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE,
-                     :HASH_COMPARE_BY_IDENTITY
+    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE
 
     # Gives a copied Hash its own mutable String keys, through Hash's own
     # methods, so a subclass overriding each_key, each_pair, replace or store
@@ -2324,11 +2322,9 @@ class Context
       HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= mutable_string_key?(key) }
       return unless mutable
 
-      identity = HASH_COMPARE_BY_IDENTITY.bind_call(hash)
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
-      fresh.compare_by_identity if identity
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
-        copied = copy_hash_key(key, identity)
+        copied = copy_hash_key(key)
         HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_HASH_KEY_FAILED)
       end
       HASH_REPLACE.bind_call(hash, fresh)
@@ -2376,14 +2372,13 @@ class Context
         (!OBJECT_FROZEN.bind_call(key) || !OBJECT_CLASS.bind_call(key).equal?(String))
     end
 
-    def copy_hash_key(key, identity = false)
+    def copy_hash_key(key)
       return key unless mutable_string_key?(key)
 
-      # The serializer writes the key as its to_s, unless it is a plain String
-      # with no methods of its own, whose to_s is itself.
+      # The serializer writes a String subclass key as its to_s, and an
+      # identity Hash a plain String key with a singleton to_s the same way.
       json_text = key.to_s
       return COPY_HASH_KEY_FAILED unless OBJECT_IS_A.bind_call(json_text, String)
-      return String.new(json_text) if OBJECT_CLASS.bind_call(key).equal?(String) && !identity
 
       CopiedKey.new(key, String.new(json_text))
     rescue Timeout::Error

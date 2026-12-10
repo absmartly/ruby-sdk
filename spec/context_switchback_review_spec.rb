@@ -666,8 +666,9 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # Every lookup finds in the copy what it found in the original, except the original key object under
-    # identity-only eql? (the copy never shares that key).
+    # Every lookup finds in the copy what it found in the original, except a key object the key class's
+    # own eql? alone admits: the original key under an identity-only eql?, or another instance under a
+    # class-checking one (the copy never shares the key).
     [
       ["eql? by identity", proc { |other| equal?(other) }, false],
       ["eql? by to_s", proc { |other| other.to_s == "zone" }, true],
@@ -770,6 +771,22 @@ module ContextSwitchbackReviewSpec
       expect(copy.keys[0].to_s.equal?(text)).to be(false)
     end
 
+    it "keeps same-text keys apart when their eql? raises for a copied key" do
+      key_class = Class.new(String) do
+        define_method(:eql?) do |other|
+          raise "foreign key" unless other.instance_of?(self.class)
+
+          equal?(other)
+        end
+      end
+      original = { key_class.new("city") => 1 }
+      original[key_class.new("city")] = 2
+      expect(original.size).to eq(2)
+      copy = context_for_copy.send(:copy_attribute_value, original)
+      expect(copy.size).to eq(2)
+      expect(copy.to_json).to eq(original.to_json)
+    end
+
     # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.
     [
       ["dup returns the key itself", proc { define_method(:dup) { self } }, true],
@@ -779,6 +796,7 @@ module ContextSwitchbackReviewSpec
        proc { define_method(:to_s) { Object.new.tap { |o| o.define_singleton_method(:to_str) { "unrelated" } } } },
        false],
       ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true],
+      ["is_a? is false", proc { define_method(:is_a?) { |_klass| false } }, true],
       ["to_s raises", proc { define_method(:to_s) { raise "no to_s" } }, false]
     ].each do |label, extra, kept|
       it "never shares an uncopyable key whose #{label}" do
