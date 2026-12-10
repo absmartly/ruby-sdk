@@ -1039,8 +1039,6 @@ class Context
 
     def materialize_wire_field(value, field)
       Absmartly::Switchback.attribute_json(value, field)
-    rescue Timeout::Error
-      raise
     rescue StandardError
       value
     end

@@ -699,6 +699,21 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    it "keeps distinct wire fields for same-text keys with different to_s values" do
+      key = Class.new(String) do
+        define_method(:to_s) { @wire }
+        attr_writer :wire
+      end
+      first = key.new("same"); first.wire = "zone"
+      second = key.new("same"); second.wire = "city"
+      original = {}.compare_by_identity
+      original[first] = +"Porto"
+      original[second] = +"Lisboa"
+      copy = context_for_copy.send(:copy_attribute_value, original)
+      expect(JSON.parse(copy.to_json)).to eq("zone" => "Porto", "city" => "Lisboa")
+      expect(copy.keys.map(&:to_s)).to eq(%w[zone city])
+    end
+
     it "keeps a custom Hash serializer's ordinary lookup when copied keys would merge" do
       region_class = Class.new(Hash) do
         define_method(:to_json) { |_opts = nil| { "city" => self["city"] }.to_json }
