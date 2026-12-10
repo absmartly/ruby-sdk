@@ -631,19 +631,17 @@ module ContextSwitchbackReviewSpec
       expect(copy.to_json).to eq("{\"city\":1}")
     end
 
-    it "copies keys whose to_s differs from their text as frozen keys that serialize as the originals" do
+    it "copies keys whose to_s differs from their text as frozen plain Strings of their JSON text" do
       named = ->(text, json) { Class.new(String) { define_method(:to_s) { json } }.new(text) }
-      original = { named.call("a", "city") => +"Lisboa", named.call("b", "city") => +"Porto", "zone" => 1 }
+      original = { named.call("a", "city") => +"Lisboa", named.call("b", "zone") => +"Porto", "tier" => 1 }
       copy = context_for_copy.send(:copy_attribute_value, original)
       expect(copy.to_json).to eq(original.to_json)
-      expect(copy.keys.length).to eq(3)
       copy.each_key do |key|
         expect(original.keys.any? { |k| k.equal?(key) && !k.frozen? }).to be(false)
-        expect([key.frozen?, key.to_s.frozen?]).to eq([true, true])
+        expect([key.class, key.frozen?]).to eq([String, true])
       end
     end
 
-    # The copy keeps the original's fields even when its keys' own comparison differs from their text's.
     {
       "hash and eql? are by identity" => lambda do |key|
         { key.call("x", "zone") => +"Porto", key.call("x", "city") => +"Lisboa" }
@@ -676,29 +674,6 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # Every lookup finds in the copy what it found in the original, except a key object the key class's
-    # own eql? alone admits: the original key under an identity-only eql?, or another instance under a
-    # class-checking one (the copy never shares the key).
-    [
-      ["eql? by identity", proc { |other| equal?(other) }, false],
-      ["eql? by same-class wire name", proc { |other| other.instance_of?(self.class) ? other.to_s == to_s : String.instance_method(:eql?).bind_call(self, other) }, true],
-      ["String's own eql?", nil, true]
-    ].each do |label, eql, by_original_key|
-      it "keeps lookups of a copied key with #{label} as the original's" do
-        key = Class.new(String) do
-          define_method(:eql?, &eql) if eql
-          define_method(:to_s) { "zone" }
-        end.new("internal")
-        original = { key => +"Lisboa" }
-        copy = context_for_copy.send(:copy_attribute_value, original)
-        expect(copy[copy.keys.first]).to eq("Lisboa")
-        %w[city internal zone].each { |text| expect(copy[text]).to eq(original[text]) }
-        expect(copy[key]).to eq(by_original_key ? original[key] : nil)
-        expect(copy.to_json).to eq(original.to_json)
-        expect(copy.keys.first).not_to equal(key)
-      end
-    end
-
     it "keeps distinct wire fields for same-text keys with different to_s values" do
       key = Class.new(String) do
         define_method(:to_s) { @wire }
@@ -719,12 +694,13 @@ module ContextSwitchbackReviewSpec
       context = context_for_copy
       deadline = Class.new(Timeout::Error)
       allow(Absmartly::Switchback).to receive(:attribute_json).and_raise(deadline)
-      expect { context.send(:materialize_wire_field, Object.new, :value) }.to raise_error(deadline)
+      expect { context.send(:materialize_wire_field, Object.new, :value, nil) }.to raise_error(deadline)
     end
 
     it "keeps a custom Hash serializer's ordinary lookup when copied keys would merge" do
       region_class = Class.new(Hash) do
-        define_method(:to_json) { |_opts = nil| { "city" => self["city"] }.to_json }
+        # A freshly allocated key each call, so the lookup can't succeed by identity.
+        define_method(:to_json) { |_opts = nil| { "city" => self[String.new("city")] }.to_json }
       end
       key = Class.new(String) do
         define_method(:hash) { object_id }
@@ -780,21 +756,6 @@ module ContextSwitchbackReviewSpec
       expect(region.keys.map(&:to_s)).to eq(%w[city unrelated unrelated])
     end
 
-    it "keeps the class and default of a Hash whose copied keys need an identity-compared table" do
-      key = Class.new(String) do
-        define_method(:hash) { object_id }
-        define_method(:eql?) { |other| equal?(other) }
-      end
-      original = Class.new(Hash).new { |_h, k| "default #{k}" }
-      original[key.new("zone")] = 1
-      original[key.new("zone")] = 2
-      copy = context_for_copy.send(:copy_attribute_value, original)
-      expect(copy.class).to eq(original.class)
-      expect(copy.compare_by_identity?).to be(false)
-      expect(copy[:missing]).to eq("default missing")
-      expect(copy.to_json).to eq(original.to_json)
-    end
-
     it "copies a key's JSON text without freezing or sharing the key's own to_s" do
       text = +"zone"
       key = Class.new(String) { define_method(:to_s) { text } }.new("other")
@@ -804,20 +765,167 @@ module ContextSwitchbackReviewSpec
       expect(copy.keys[0].to_s.equal?(text)).to be(false)
     end
 
-    it "keeps same-text keys apart when their eql? raises for a copied key" do
-      key_class = Class.new(String) do
-        define_method(:eql?) do |other|
-          raise "foreign key" unless other.instance_of?(self.class)
-
-          equal?(other)
-        end
+    it "keeps the class, default and comparison mode of a copied Hash" do
+      key = Class.new(String) { define_method(:to_s) { "zone" } }
+      original = Class.new(Hash).new { |_h, k| "default #{k}" }
+      original[key.new("internal")] = 1
+      identity = Class.new(Hash).new.compare_by_identity
+      identity[key.new("internal")] = 2
+      [original, identity].each do |hash|
+        copy = context_for_copy.send(:copy_attribute_value, hash)
+        expect([copy.class, copy.compare_by_identity?]).to eq([hash.class, hash.compare_by_identity?])
+        expect(copy.to_json).to eq(hash.to_json)
       end
-      original = { key_class.new("city") => 1 }
-      original[key_class.new("city")] = 2
-      expect(original.size).to eq(2)
+      expect(context_for_copy.send(:copy_attribute_value, original)[:missing]).to eq("default missing")
+    end
+
+    it "keeps a field whose key overrides method" do
+      town = +"town"
+      town.define_singleton_method(:method) { |_name| raise NameError, "no method" }
+      town.freeze
+      original = { Class.new(String).new("city") => +"Lisboa", town => +"Faro" }
       copy = context_for_copy.send(:copy_attribute_value, original)
-      expect(copy.size).to eq(2)
-      expect(copy.to_json).to eq(original.to_json)
+      expect(JSON.parse(copy.to_json)).to eq("city" => "Lisboa", "town" => "Faro")
+    end
+
+    it "keeps a frozen plain key, so an identity serializer's lookup by it still finds its field" do
+      city = "city"
+      region_class = Class.new(Hash) do
+        define_method(:to_json) { |_opts = nil| { "city" => self[city] }.to_json }
+      end
+      region = region_class.new.compare_by_identity
+      region[city] = +"Lisboa"
+      region[Class.new(String).new("other")] = +"Porto"
+      bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq("city" => "Lisboa")
+    end
+
+    it "keeps saved fields when the caller later changes a source key's comparison state" do
+      token = Struct.new(:value).new(1)
+      key_class = Class.new(String) do
+        attr_accessor :wire, :token
+
+        define_method(:to_s) { wire }
+        define_method(:eql?) { |other| other.instance_of?(self.class) && self.token.value == other.token.value }
+      end
+      make = lambda do |wire, own|
+        key = key_class.new("same")
+        key.wire = wire
+        key.token = own
+        key
+      end
+      region = { "city" => +"Lisboa" }
+      region[make.call("town", token)] = +"Faro"
+      region[make.call("district", Struct.new(:value).new(2))] = +"Braga"
+      bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(JSON.parse(region.to_json)).to eq("city" => "Lisboa", "town" => "Faro", "district" => "Braga")
+      token.value = 2
+      context.set_attribute("region", { "city" => +"Faro" })
+      context.track("goal")
+      context.publish
+      exposure_body = bodies.find { |body| body["exposures"] }
+      expect(exposure_body["attributes"].find { |a| a["name"] == "region" }["value"])
+        .to eq("city" => "Lisboa", "town" => "Faro", "district" => "Braga")
+    end
+
+    # The value's custom JSON fails once while it is rendered for the request, so the check reads the
+    # caller's object itself, and the caller's deadline lands in that read.
+    it "propagates a caller Timeout from the attribution check and sends nothing" do
+      deadline = Class.new(Timeout::Error)
+      calls = nil
+      region = Object.new
+      region.define_singleton_method(:to_json) do |*|
+        unless calls.nil?
+          calls += 1
+          raise "render failed" if calls == 1
+
+          sleep 0.5
+        end
+        '{"city":"Lisboa"}'
+      end
+      sent = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: recording_publisher(sent, [OpenStruct.new(success?: true)]))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.track("goal")
+      calls = 0
+      expect { Timeout.timeout(0.05, deadline) { context.publish } }.to raise_error(deadline)
+      expect(sent).to be_empty
+      expect(context.pending_count).to eq(2)
+    end
+
+    it "keeps a frozen plain key itself, and copies one with its own to_s" do
+      plain = "city"
+      custom = +"zone"
+      custom.define_singleton_method(:to_s) { "zone" }
+      custom.freeze
+      copy = context_for_copy.send(:copy_attribute_value, { plain => 1, custom => 2 })
+      expect(copy.keys[0]).to equal(plain)
+      expect(copy.keys[1]).not_to equal(custom)
+      expect(copy.to_json).to eq('{"city":1,"zone":2}')
+    end
+
+    it "copies a frozen plain key overriding method and its own to_s, keeping its field" do
+      town = +"internal"
+      town.define_singleton_method(:method) { |_name| raise NameError, "no method" }
+      town.define_singleton_method(:to_s) { "town" }
+      town.freeze
+      original = {}.compare_by_identity
+      original[Class.new(String).new("city")] = +"Lisboa"
+      original[town] = +"Faro"
+      copy = context_for_copy.send(:copy_attribute_value, original)
+      expect(JSON.parse(copy.to_json)).to eq(JSON.parse(original.to_json))
+      expect(copy.keys).not_to include(satisfy { |k| k.equal?(town) })
+    end
+
+    it "detects a custom-JSON value whose method raises" do
+      value = +"city"
+      value.define_singleton_method(:method) { |_name| raise NameError, "no method" }
+      value.define_singleton_method(:to_json) { |*| '"zone"' }
+      expect(context_for_copy.send(:custom_wire_value?, value)).to be(true)
+    end
+
+    it "copies a checked custom-JSON value whose rendering fails, sharing nothing" do
+      region = { +"city" => +"Lisboa" }
+      region.define_singleton_method(:to_json) { |*| raise "render failed" }
+      snapshot = context_for_copy.send(:snapshot_value, region)
+      expect(snapshot).not_to equal(region)
+      expect(snapshot["city"]).not_to equal(region["city"])
+    end
+
+    it "propagates a caller Timeout from a cluster name's JSON" do
+      deadline = Class.new(Timeout::Error)
+      name = Class.new(String) { define_method(:to_json) { |*| raise deadline } }.new("city")
+      expect { context_for_copy.send(:cluster_name, name) }.to raise_error(deadline)
+    end
+
+    it "keeps a period's checked custom-JSON value as rendered, whatever the caller changes later" do
+      text = +"Lisboa"
+      region = Object.new
+      region.define_singleton_method(:to_json) { |*| { "city" => text }.to_json }
+      bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      slot = context.send(:switchback_slots).values.find(&:switchback)
+      text.replace("Faro")
+      expect(slot.serving_attributes.find { |a| a.name == "region" }.value).to eq("city" => "Lisboa")
     end
 
     # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.

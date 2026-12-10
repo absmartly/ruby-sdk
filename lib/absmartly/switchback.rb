@@ -188,6 +188,8 @@ module Absmartly
         # cluster) when it has none.
         def json_value(value)
           Switchback.attribute_json(value)
+        rescue Timeout::Error
+          raise
         rescue StandardError
           nil
         end
@@ -203,6 +205,8 @@ module Absmartly
           end
 
           Switchback.attribute_json(value)
+        rescue Timeout::Error
+          raise
         rescue StandardError
           nil
         end

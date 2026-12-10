@@ -886,8 +886,8 @@ class Context
     # attributes its period read. Requests go in order and stop at the first
     # failure (close, with drop_rejected, drops the rejected request's events
     # and sends the rest). Each request is logged, and its events removed by
-    # identity, as it is handled. Returns [event, response, failure]: the event is nil
-    # unless a rejected request stopped the call. An exposure whose served
+    # identity, as it is handled. Returns [response, failure]: the failure is
+    # nil unless a rejected request stopped the call. An exposure whose served
     # cluster can't be rebuilt is dropped and logged, never sent with another
     # cluster.
     def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
@@ -1012,37 +1012,53 @@ class Context
     def publish_attributes(attributes, roots = nil)
       attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
-        value = copy_attribute_value(attribute.value)
-        if roots
-          name = materialize_wire_field(name, :name) if name.is_a?(String) && custom_wire_value?(name)
-          value = materialize_wire_field(value, :value) if roots.include?(cluster_name(name)) && custom_wire_value?(value)
+        name = materialize_wire_field(name, :name, name) if roots && name.is_a?(String) && custom_wire_value?(name)
+        value = if roots&.include?(cluster_name(name))
+          snapshot_value(attribute.value)
+        else
+          copy_attribute_value(attribute.value)
         end
         Attribute.new(name, value, attribute.set_at)
       end
     end
 
-    def custom_wire_value?(value, seen = {}.compare_by_identity)
-      return false if seen.key?(value)
+    # A checked cluster source's value as the request will carry it. Custom
+    # JSON is rendered from the caller's own object, before any copy, so its
+    # serializer sees exactly what it would see when published; any other
+    # value is copied.
+    def snapshot_value(value)
+      return copy_attribute_value(value) unless custom_wire_value?(value)
+
+      materialize_wire_field(value, :value, COPY_FAILED).then do |rendered|
+        rendered.equal?(COPY_FAILED) ? copy_attribute_value(value) : rendered
+      end
+    end
+
+    # Searched to the depth the copy goes; deeper parts are published as the
+    # caller's own objects either way.
+    def custom_wire_value?(value, seen = {}.compare_by_identity, depth = 0)
+      return false if seen.key?(value) || depth > Absmartly::Switchback::AttributePath::MAX_DEPTH
+
       seen[value] = true
       case value
-      when String then value.method(:to_json).owner != String.instance_method(:to_json).owner
+      when String then own_method_owner(value, :to_json) != String.instance_method(:to_json).owner
       when Array
-        value.method(:to_json).owner != Array.instance_method(:to_json).owner ||
-          value.any? { |item| custom_wire_value?(item, seen) }
+        own_method_owner(value, :to_json) != Array.instance_method(:to_json).owner ||
+          value.any? { |item| custom_wire_value?(item, seen, depth + 1) }
       when Hash
-        value.method(:to_json).owner != Hash.instance_method(:to_json).owner ||
-          value.any? { |key, item| custom_wire_value?(key, seen) || custom_wire_value?(item, seen) }
+        own_method_owner(value, :to_json) != Hash.instance_method(:to_json).owner ||
+          value.any? { |key, item| custom_wire_value?(key, seen, depth + 1) || custom_wire_value?(item, seen, depth + 1) }
       when NilClass, TrueClass, FalseClass, Numeric, Symbol then false
       else true
       end
     end
 
-    def materialize_wire_field(value, field)
+    def materialize_wire_field(value, field, fallback)
       Absmartly::Switchback.attribute_json(value, field)
     rescue Timeout::Error
       raise
     rescue StandardError
-      value
+      fallback
     end
 
     # Preserve history for fallback publishes without deep-copying values that
@@ -1074,7 +1090,7 @@ class Context
             superseded ||= !previous.nil?
             latest[root] = attribute if previous.nil? || attribute.set_at >= previous.set_at
           end
-          Attribute.new(name, copy_attribute_value(attribute.value), attribute.set_at)
+          Attribute.new(name, snapshot_value(attribute.value), attribute.set_at)
         elsif name.equal?(attribute.name)
           attribute
         else
@@ -2285,10 +2301,7 @@ class Context
       elsif copy.is_a?(Hash)
         copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1) }
         # dup shares mutable keys a Hash doesn't copy itself (those of a
-        # String subclass, or of an identity-compared Hash). The copy is
-        # refilled from a fresh table with copied keys (transform_keys! can
-        # merge or duplicate identity keys of equal text), keeping its class,
-        # identity comparison and default.
+        # String subclass, or of an identity-compared Hash).
         copy_hash_keys(copy)
       end
       copy
@@ -2305,29 +2318,28 @@ class Context
     HASH_STORE = Hash.instance_method(:store)
     private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE
 
-    # Gives a copied Hash its own mutable String keys, through Hash's own
-    # methods, so a subclass overriding each_key, each_pair, replace or store
-    # can't break the copy. The refill table starts as a native copy of the
-    # Hash, cleared, so it keeps the default, default proc and identity mode.
-    # No mutable key is shared with an earlier request, whose publisher could
-    # rename it into the checked path, and none is copied through its own
-    # dup (which may return the key itself). A key is replaced by a plain
-    # String when the serializer writes its own text, and by a frozen
-    # CopiedKey when it writes another (the key's to_s). One with no JSON
-    # text is left out of the copy. A copied key retains its original
-    # hash/eql? behavior, so fields stay distinct and the Hash's ordinary
-    # lookup semantics stay intact.
+    # Gives a copied Hash keys of its own, through Hash's own methods, so a
+    # subclass overriding each_key, each_pair, replace or store can't break
+    # the copy. The refill table starts as a native copy of the Hash,
+    # cleared, so it keeps the default, default proc and identity mode. A
+    # String key the request could see change (a mutable one, a subclass, or
+    # one with its own to_s) is replaced by a frozen plain String of the text
+    # the serializer writes for it, so no later edit to the caller's key or
+    # its comparison can change the saved fields; fields that write the same
+    # name keep the last value, as a JSON reader takes them. A key with no
+    # String text is left out. A frozen plain String writes itself and can't
+    # change, so it is kept, and an identity lookup by it still finds it.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
-      mutable = false
-      HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= mutable_string_key?(key) }
-      return unless mutable
+      changing = false
+      HASH_EACH_KEY.bind_call(hash) { |key| break changing = true if changing_string_key?(key) }
+      return unless changing
 
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
-        copied = copy_hash_key(key)
-        HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_HASH_KEY_FAILED)
+        copied = changing_string_key?(key) ? wire_text_key(key) : key
+        HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_FAILED)
       end
       HASH_REPLACE.bind_call(hash, fresh)
     rescue Timeout::Error
@@ -2336,66 +2348,34 @@ class Context
       nil
     end
 
-    COPY_HASH_KEY_FAILED = Object.new.freeze
-
-    # A frozen copy of a String subclass Hash key: the key's own text and
-    # eql? (a Hash hashes a String key by its text, whatever its class), so
-    # it collides with and is found by the copy's other keys and lookups
-    # exactly as the original was (a plain String of its JSON text could
-    # merge two distinct fields), written to JSON as the original was.
-    class CopiedKey < String
-      def initialize(original, json_text)
-        super(original)
-        @json_text = json_text.freeze
-        @original_eql = original.method(:eql?)
-        @original_key = original
-        freeze
-      end
-
-      def eql?(other)
-        compared = other.is_a?(CopiedKey) ? other.original_key : other
-        @original_eql.call(compared)
-      rescue Timeout::Error
-        raise
-      rescue StandardError
-        false
-      end
-
-      protected
-        attr_reader :original_key
-
-      public
-
-      def to_s
-        @json_text
-      end
-    end
-    private_constant :COPY_HASH_KEY_FAILED, :CopiedKey
-
-    # Object's own is_a? and frozen?, which a key's class can't override.
+    COPY_FAILED = Object.new.freeze
+    # Object's own predicates and reflection, which a key's or value's class
+    # can't override.
     OBJECT_IS_A = Object.instance_method(:is_a?)
     OBJECT_FROZEN = Object.instance_method(:frozen?)
     OBJECT_CLASS = Object.instance_method(:class)
-    private_constant :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS
+    OBJECT_METHOD = Object.instance_method(:method)
+    STRING_TO_S = String.instance_method(:to_s)
+    private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S
 
-    def mutable_string_key?(key)
-      return false unless OBJECT_IS_A.bind_call(key, String)
-      true
+    def own_method_owner(object, name)
+      OBJECT_METHOD.bind_call(object, name).owner
     end
 
-    def copy_hash_key(key)
-      return key unless mutable_string_key?(key)
+    def changing_string_key?(key)
+      return false unless OBJECT_IS_A.bind_call(key, String)
 
-      # The serializer writes a String subclass key as its to_s, and an
-      # identity Hash a plain String key with a singleton to_s the same way.
-      json_text = key.to_s
-      return COPY_HASH_KEY_FAILED unless OBJECT_IS_A.bind_call(json_text, String)
+      !OBJECT_FROZEN.bind_call(key) || !OBJECT_CLASS.bind_call(key).equal?(String) ||
+        !own_method_owner(key, :to_s).equal?(STRING_TO_S.owner)
+    end
 
-      CopiedKey.new(key, String.new(json_text))
+    def wire_text_key(key)
+      text = key.to_s
+      OBJECT_IS_A.bind_call(text, String) ? String.new(text).freeze : COPY_FAILED
     rescue Timeout::Error
       raise
     rescue StandardError
-      COPY_HASH_KEY_FAILED
+      COPY_FAILED
     end
 
     # An attribute name as the published JSON writes it (UTF-8 text, so a
@@ -2428,6 +2408,8 @@ class Context
       # Trimmed only when padded: trimming allocates, and a long-running
       # context classifies its whole attribute history on each new period.
       text.match?(EDGE_WHITESPACE) ? trim_name(text) : text
+    rescue Timeout::Error
+      raise
     rescue StandardError
       # Invalid bytes have no JSON text (matching raises ArgumentError on
       # them), and a subclass's JSON may raise, so the name matches no path
