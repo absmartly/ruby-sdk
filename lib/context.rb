@@ -2311,9 +2311,9 @@ class Context
     # dup (which may return the key itself). A key is replaced by a plain
     # String when the serializer writes its own text, and by a frozen
     # CopiedKey when it writes another (the key's to_s). One with no JSON
-    # text is left out of the copy. A Hash whose copied keys would merge
-    # (a key class redefining hash or eql?) keeps its own keys, so its
-    # fields stay as published.
+    # text is left out of the copy. When copied keys would merge (a key
+    # class redefining hash or eql?), the copy compares its keys by
+    # identity, so every field stays as published.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
@@ -2321,16 +2321,18 @@ class Context
       HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= mutable_string_key?(key) }
       return unless mutable
 
-      fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
-      stored = 0
+      pairs = []
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
         copied = copy_hash_key(key)
-        next if copied.equal?(COPY_HASH_KEY_FAILED)
-
-        HASH_STORE.bind_call(fresh, copied, item)
-        stored += 1
+        pairs << [copied, item] unless copied.equal?(COPY_HASH_KEY_FAILED)
       end
-      HASH_REPLACE.bind_call(hash, fresh) if HASH_SIZE.bind_call(fresh) == stored
+      fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
+      pairs.each { |copied, item| HASH_STORE.bind_call(fresh, copied, item) }
+      if HASH_SIZE.bind_call(fresh) != pairs.size
+        fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash)).compare_by_identity
+        pairs.each { |copied, item| HASH_STORE.bind_call(fresh, copied, item) }
+      end
+      HASH_REPLACE.bind_call(hash, fresh)
     rescue StandardError
       nil
     end

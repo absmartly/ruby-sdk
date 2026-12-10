@@ -642,6 +642,50 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    it "keeps the checked cluster when an earlier publisher renames keys that compare by identity" do
+      bodies = []
+      raw_bodies = []
+      publisher = json_publisher(bodies, raw_bodies)
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        if event.goals
+          event.attributes.each do |a|
+            next unless a.value.is_a?(Hash)
+
+            a.value.each_key { |k| k.replace("city") if k == "unrelated" && !k.frozen? }
+          end
+        end
+        result
+      end
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      identity_key = Class.new(String) do
+        define_method(:hash) { object_id }
+        define_method(:eql?) { |other| equal?(other) }
+      end
+      region = { identity_key.new("city") => +"Lisboa", identity_key.new("unrelated") => +"Porto",
+                 identity_key.new("unrelated") => +"Braga" }
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.set_attribute("region", { "city" => +"Faro" })
+      context.track("goal")
+      context.publish
+      expect(bodies.length).to eq(2)
+      expect(credited_region_cities(bodies)).to eq(["Lisboa"])
+      expect(raw_bodies.last.scan('"city"').length).to eq(1)
+      expect(region.keys.map(&:to_s)).to eq(%w[city unrelated unrelated])
+    end
+
+    it "copies a key's JSON text without freezing or sharing the key's own to_s" do
+      text = +"zone"
+      key = Class.new(String) { define_method(:to_s) { text } }.new("other")
+      copy = context_for_copy.send(:copy_attribute_value, { key => 1 })
+      expect(text.frozen?).to be(false)
+      expect(copy.keys[0].to_s).to eq("zone")
+      expect(copy.keys[0].to_s.equal?(text)).to be(false)
+    end
+
     # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.
     [
       ["dup returns the key itself", proc { define_method(:dup) { self } }, true],
