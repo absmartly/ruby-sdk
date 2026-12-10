@@ -4,6 +4,7 @@
 require "fiber"
 require "set"
 require "timeout"
+require "net/protocol"
 require_relative "hashing"
 require_relative "type_utils"
 require_relative "variant_assigner"
@@ -972,7 +973,7 @@ class Context
         # later request is sent; a logger that fails is still ignored, as on
         # the ordinary path.
         if failed
-          notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure.message)
+          notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
         else
           notify_delivery(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
         end
@@ -980,16 +981,16 @@ class Context
       [nil, response]
     end
 
-    # log_event for a split publish's per-request notification, except that
-    # a Timeout::Error itself escaping the logger is a cancellation and
-    # propagates (the default Timeout form already does), so no later request
-    # of the split is sent. A Timeout the logger handles itself stays its own;
-    # the logger's other failures, its sink's Net::ReadTimeout and other
-    # Timeout::Error subclasses included, are ignored, as log_event does.
+    # log_event for a split publish's per-request notification. A caller's
+    # Timeout::Error itself propagates so no later request is sent; a sink's
+    # Net::ReadTimeout and other logger failures are ignored, as log_event does.
     def notify_delivery(event, data)
-      @event_logger&.handle_event(event, data)
+      return if @event_logger.nil?
+
+      payload = event == ContextEventLogger::EVENT_TYPE::ERROR ? data.message : data
+      @event_logger.handle_event(event, payload)
     rescue StandardError => e
-      raise if e.instance_of?(Timeout::Error)
+      raise if e.is_a?(Timeout::Error) && !e.is_a?(Net::ReadTimeout)
 
       nil
     end
@@ -2306,18 +2307,24 @@ class Context
       return unless mutable
 
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
-      HASH_EACH_PAIR.bind_call(hash) { |key, item| HASH_STORE.bind_call(fresh, copy_hash_key(key), item) }
+      HASH_EACH_PAIR.bind_call(hash) do |key, item|
+        copied = copy_hash_key(key)
+        HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_HASH_KEY_FAILED)
+      end
       HASH_REPLACE.bind_call(hash, fresh)
     rescue StandardError
       nil
     end
+
+    COPY_HASH_KEY_FAILED = Object.new.freeze
+    private_constant :COPY_HASH_KEY_FAILED
 
     def copy_hash_key(key)
       return key unless key.is_a?(String) && !key.frozen?
 
       key.dup
     rescue StandardError
-      key
+      COPY_HASH_KEY_FAILED
     end
 
     # An attribute name as the published JSON writes it (UTF-8 text, so a

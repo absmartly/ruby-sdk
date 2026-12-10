@@ -259,16 +259,33 @@ module ContextSwitchbackReviewSpec
     [RuntimeError.new("logger down"), Net::ReadTimeout.new].each do |error|
       it "ignores a logger raising #{error.class} during a split delivery notification" do
         sent = []
+        callbacks = 0
         logger = Object.new
         logger.define_singleton_method(:handle_event) do |type, _data|
+          callbacks += 1 if type == ContextEventLogger::EVENT_TYPE::PUBLISH
           raise error if type == ContextEventLogger::EVENT_TYPE::PUBLISH
         end
         context = split_publish_context(recording_publisher(sent, []))
         context.instance_variable_set(:@event_logger, logger)
         expect { context.publish }.not_to raise_error
+        expect(callbacks).to eq(2)
         expect(sent.length).to eq(2)
         expect(context.pending_count).to eq(0)
       end
+    end
+
+    it "does not format a rejected response when there is no logger" do
+      sent = []
+      failure = Class.new(StandardError) do
+        define_method(:message) { raise ArgumentError, "bad message" }
+      end.new
+      response = Object.new
+      response.define_singleton_method(:exception) { failure }
+      response.define_singleton_method(:success?) { false }
+      context = split_publish_context(recording_publisher(sent, [response]))
+      expect { context.close }.not_to raise_error
+      expect(sent.length).to eq(2)
+      expect(context.pending_count).to eq(0)
     end
 
     # A Timeout the logger starts and handles itself is the logger's own: publish sends the rest and
@@ -327,7 +344,7 @@ module ContextSwitchbackReviewSpec
         clock.now = ANCHOR + 10
         region = region_class.new
         region["city"] = +"Lisboa"
-        region[other_key_class.new("other")] = 1
+        region[other_key_class.new("other")] = +"Porto"
         context.set_attribute("region", region)
         expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
         context.set_attribute("region", { "city" => +"Faro" })
@@ -444,6 +461,21 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    it "propagates a caller Timeout subclass during a split delivery notification" do
+      deadline = Class.new(Timeout::Error)
+      sent = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        sleep 0.5 if type == ContextEventLogger::EVENT_TYPE::PUBLISH
+      end
+      response = OpenStruct.new(success?: true)
+      context = split_publish_context(recording_publisher(sent, [response]))
+      context.instance_variable_set(:@event_logger, logger)
+      expect { Timeout.timeout(0.05, deadline) { context.publish } }.to raise_error(deadline)
+      expect(sent.length).to eq(1)
+      expect(context.pending_count).to eq(1)
+    end
+
     # The cluster path's key in a later checked request stays the checked one when another key of the
     # same Hash can't be copied.
     it "keeps the checked cluster key when an unrelated key can't be copied" do
@@ -456,7 +488,9 @@ module ContextSwitchbackReviewSpec
           event.attributes.each do |a|
             next unless a.value.is_a?(Hash)
 
-            a.value.each_key { |k| k.replace("other") if k == "city" && !k.frozen? }
+            a.value.each_key do |k|
+              k.replace("city") if k == "unrelated" && !k.frozen?
+            end
           end
         end
         result
