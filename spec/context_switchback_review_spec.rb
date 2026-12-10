@@ -2704,7 +2704,7 @@ module ContextSwitchbackReviewSpec
     # A cluster attribute name padded with any character Java's String.trim removes (U+0000 to U+0020)
     # at either end is the Collector's trimmed name.
     ["city ", "city\t", "\tcity", "\ncity", "city\n", "\rcity\v", "city\0", "\fcity", "\0city", "city\u001F",
-     "\u0001city"].each do |padded|
+     "\u0001city", "  city\u001F\u001F", "\0\0city", " \t\n\r\0city\u0001 \u001F"].each do |padded|
       it "serves a cluster set under the padded name #{padded.inspect}" do
         context = create_context([switchback], attributes: {})
         clock.now = ANCHOR + 10

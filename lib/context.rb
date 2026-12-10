@@ -70,7 +70,6 @@ class Context
   # Characters the Collector's String.trim removes from either end of a name:
   # U+0000 to U+0020.
   EDGE_WHITESPACE = /\A[\x00-\x20]|[\x00-\x20]\z/.freeze
-  EDGE_TRIM = /\A[\x00-\x20]+|[\x00-\x20]+\z/.freeze
   # Symbol#name (Ruby 3.0+) returns a cached frozen String; to_s allocates.
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
@@ -78,7 +77,7 @@ class Context
   private_constant :SWITCHBACK, :SINK_TIMEOUTS, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
-                   :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :EDGE_TRIM, :SYMBOL_NAME, :SAME_TEXT
+                   :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
 
   attr_reader :pending_count
 
@@ -2381,12 +2380,22 @@ class Context
       end
       # Trimmed only when padded: trimming allocates, and a long-running
       # context classifies its whole attribute history on each new period.
-      text.match?(EDGE_WHITESPACE) ? text.gsub(EDGE_TRIM, "") : text
+      text.match?(EDGE_WHITESPACE) ? trim_name(text) : text
     rescue StandardError
       # Invalid bytes have no JSON text (matching raises ArgumentError on
       # them), and a subclass's JSON may raise, so the name matches no path
       # rather than failing the read.
       nil
+    end
+
+    # Bytes 0x00 to 0x20 are never part of a UTF-8 multibyte character, so
+    # trimming them by byte index keeps the text valid.
+    def trim_name(text)
+      first = 0
+      last = text.bytesize - 1
+      first += 1 while first <= last && text.getbyte(first) <= 0x20
+      last -= 1 while last >= first && text.getbyte(last) <= 0x20
+      text.byteslice(first, last - first + 1)
     end
 
     # The attribute the Collector records with an exposure at now: among those
