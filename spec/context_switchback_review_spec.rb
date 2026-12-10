@@ -609,11 +609,47 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    # The copy keeps the original's fields even when its keys' own comparison differs from their text's.
+    {
+      "hash and eql? are by identity" => lambda do |key|
+        { key.call("x", "zone") => +"Porto", key.call("x", "city") => +"Lisboa" }
+      end,
+      "== is always true" => lambda do |key|
+        { key.call("x", "city") => +"Lisboa" }
+      end
+    }.each do |label, build|
+      it "publishes the original fields and cluster for keys whose #{label}" do
+        bodies = []
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                                 attributes: {}, publisher: json_publisher(bodies))
+        clock.now = ANCHOR + 10
+        key = lambda do |text, json|
+          Class.new(String) do
+            define_method(:to_s) { json }
+            define_method(:hash) { object_id }
+            define_method(:eql?) { |other| equal?(other) }
+            define_method(:==) { |_other| true }
+          end.new(text)
+        end
+        region = build.call(key)
+        published = JSON.parse(region.to_json)
+        expect(published["city"]).to eq("Lisboa")
+        context.set_attribute("region", region)
+        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        expect(context.pending_count).to eq(1)
+        context.publish
+        expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq(published)
+      end
+    end
+
     # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.
     [
       ["dup returns the key itself", proc { define_method(:dup) { self } }, true],
       ["to_s returns itself", proc { define_method(:to_s) { self } }, true],
       ["to_s returns a Symbol", proc { define_method(:to_s) { :unrelated } }, false],
+      ["to_s returns a non-String with to_str",
+       proc { define_method(:to_s) { Object.new.tap { |o| o.define_singleton_method(:to_str) { "unrelated" } } } },
+       false],
       ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true],
       ["to_s raises", proc { define_method(:to_s) { raise "no to_s" } }, false]
     ].each do |label, extra, kept|

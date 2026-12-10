@@ -2299,7 +2299,8 @@ class Context
     HASH_REPLACE = Hash.instance_method(:replace)
     HASH_CLEAR = Hash.instance_method(:clear)
     HASH_STORE = Hash.instance_method(:store)
-    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE
+    HASH_SIZE = Hash.instance_method(:size)
+    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE, :HASH_SIZE
 
     # Gives a copied Hash its own mutable String keys, through Hash's own
     # methods, so a subclass overriding each_key, each_pair, replace or store
@@ -2310,7 +2311,9 @@ class Context
     # dup (which may return the key itself). A key is replaced by a plain
     # String when the serializer writes its own text, and by a frozen
     # CopiedKey when it writes another (the key's to_s). One with no JSON
-    # text is left out of the copy.
+    # text is left out of the copy. A Hash whose copied keys would merge
+    # (a key class redefining hash or eql?) keeps its own keys, so its
+    # fields stay as published.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
@@ -2319,11 +2322,15 @@ class Context
       return unless mutable
 
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
+      stored = 0
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
         copied = copy_hash_key(key)
-        HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_HASH_KEY_FAILED)
+        next if copied.equal?(COPY_HASH_KEY_FAILED)
+
+        HASH_STORE.bind_call(fresh, copied, item)
+        stored += 1
       end
-      HASH_REPLACE.bind_call(hash, fresh)
+      HASH_REPLACE.bind_call(hash, fresh) if HASH_SIZE.bind_call(fresh) == stored
     rescue StandardError
       nil
     end
@@ -2363,6 +2370,7 @@ class Context
       # The serializer writes the key as its to_s, unless it is a plain String
       # with no methods of its own, whose to_s is itself.
       json_text = key.to_s
+      return COPY_HASH_KEY_FAILED unless OBJECT_IS_A.bind_call(json_text, String)
       return String.new(key) if STRING_EQUAL.bind_call(key, json_text)
 
       CopiedKey.new(key, String.new(json_text))
