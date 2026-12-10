@@ -1039,6 +1039,8 @@ class Context
 
     def materialize_wire_field(value, field)
       Absmartly::Switchback.attribute_json(value, field)
+    rescue Timeout::Error
+      raise
     rescue StandardError
       value
     end
@@ -2346,14 +2348,23 @@ class Context
         super(original)
         @json_text = json_text.freeze
         @original_eql = original.method(:eql?)
+        @original_key = original
         freeze
       end
 
       def eql?(other)
-        @original_eql.call(other)
+        compared = other.is_a?(CopiedKey) ? other.original_key : other
+        @original_eql.call(compared)
+      rescue Timeout::Error
+        raise
       rescue StandardError
         false
       end
+
+      protected
+        attr_reader :original_key
+
+      public
 
       def to_s
         @json_text
@@ -2369,10 +2380,7 @@ class Context
 
     def mutable_string_key?(key)
       return false unless OBJECT_IS_A.bind_call(key, String)
-      return true unless OBJECT_FROZEN.bind_call(key)
-      return true unless OBJECT_CLASS.bind_call(key).equal?(String)
-
-      key.method(:to_s).owner != String.instance_method(:to_s).owner
+      true
     end
 
     def copy_hash_key(key)

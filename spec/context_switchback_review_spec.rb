@@ -681,7 +681,7 @@ module ContextSwitchbackReviewSpec
     # class-checking one (the copy never shares the key).
     [
       ["eql? by identity", proc { |other| equal?(other) }, false],
-      ["eql? by to_s", proc { |other| other.to_s == "zone" }, true],
+      ["eql? by same-class wire name", proc { |other| other.instance_of?(self.class) ? other.to_s == to_s : String.instance_method(:eql?).bind_call(self, other) }, true],
       ["String's own eql?", nil, true]
     ].each do |label, eql, by_original_key|
       it "keeps lookups of a copied key with #{label} as the original's" do
@@ -712,6 +712,14 @@ module ContextSwitchbackReviewSpec
       copy = context_for_copy.send(:copy_attribute_value, original)
       expect(JSON.parse(copy.to_json)).to eq("zone" => "Porto", "city" => "Lisboa")
       expect(copy.keys.map(&:to_s)).to eq(%w[zone city])
+      expect(copy.keys.map { |k| k.frozen? }).to all(be(true))
+    end
+
+    it "propagates a Timeout raised while materializing a custom wire value" do
+      context = context_for_copy
+      deadline = Class.new(Timeout::Error)
+      allow(Absmartly::Switchback).to receive(:attribute_json).and_raise(deadline)
+      expect { context.send(:materialize_wire_field, Object.new, :value) }.to raise_error(deadline)
     end
 
     it "keeps a custom Hash serializer's ordinary lookup when copied keys would merge" do
