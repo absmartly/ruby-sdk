@@ -1013,19 +1013,13 @@ class Context
       attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
         name = materialize_wire_field(name, :name, name) if roots && name.is_a?(String) && custom_wire_value?(name)
-        value = if roots&.include?(cluster_name(name))
-          snapshot_value(attribute.value)
-        else
-          copy_attribute_value(attribute.value)
-        end
-        Attribute.new(name, value, attribute.set_at)
+        Attribute.new(name, snapshot_value(attribute.value), attribute.set_at)
       end
     end
 
-    # A checked cluster source's value as the request will carry it. Custom
-    # JSON is rendered from the caller's own object, before any copy, so its
-    # serializer sees exactly what it would see when published; any other
-    # value is copied.
+    # A value as the request will carry it. Custom JSON is rendered from the
+    # caller's own object, before any copy, so its serializer sees exactly
+    # what it would see when published; any other value is copied.
     def snapshot_value(value)
       return copy_attribute_value(value) unless custom_wire_value?(value)
 

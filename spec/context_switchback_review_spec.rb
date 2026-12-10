@@ -928,6 +928,55 @@ module ContextSwitchbackReviewSpec
       expect(slot.serving_attributes.find { |a| a.name == "region" }.value).to eq("city" => "Lisboa")
     end
 
+    # Any attribute's custom JSON is rendered from the caller's object, so a serializer reading by its own
+    # keys sees them as published, cluster source or not.
+    [
+      ["a key whose to_s differs from its text", false],
+      ["a mutable plain key in an identity Hash", true]
+    ].each do |label, identity|
+      it "publishes a non-cluster attribute's custom JSON that reads by #{label}" do
+        key = identity ? +"a" : Class.new(String) { define_method(:to_s) { "city" } }.new("a")
+        meta = Class.new(Hash) { define_method(:to_json) { |*args| { "x" => self[key] }.to_json(*args) } }.new
+        meta.compare_by_identity if identity
+        meta[key] = +"v"
+        expect(meta.to_json).to eq('{"x":"v"}')
+        bodies = []
+        context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+        clock.now = ANCHOR + 10
+        context.set_attribute("city", +"Lisboa")
+        context.set_attribute("meta", meta)
+        context.treatment("exp_sb")
+        context.publish
+        expect(bodies[0]["attributes"].find { |a| a["name"] == "meta" }["value"]).to eq("x" => "v")
+      end
+    end
+
+    it "writes a checked cluster attribute's custom-JSON name as rendered when it was checked" do
+      name_class = Class.new(String) do
+        attr_accessor :wire
+
+        define_method(:to_json) { |*args| wire.to_json(*args) }
+      end
+      name = name_class.new("city")
+      name.wire = +"city"
+      bodies = []
+      publisher = json_publisher(bodies)
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        name.wire.replace("town") if event.goals
+        result
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute(name, +"Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", +"Faro")
+      context.track("goal")
+      context.publish
+      exposure_body = bodies.find { |body| body["exposures"] }
+      expect(exposure_body["attributes"].map { |a| a["name"] }).to eq(["city"])
+    end
+
     # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.
     [
       ["dup returns the key itself", proc { define_method(:dup) { self } }, true],
@@ -2842,7 +2891,8 @@ module ContextSwitchbackReviewSpec
       publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
-        event.attributes.find { |a| a.name == "other" }.value.wire.replace("Porto") if event.goals
+        # The request carries the rendered text; the callback edits the caller's own object instead.
+        city.wire.replace("Porto") if event.goals
         result
       end
       context = create_context([switchback], attributes: {}, publisher: publisher)
