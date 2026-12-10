@@ -187,7 +187,6 @@ RSpec.describe "Local server integration (real HTTP)" do
     expect(bodies.last["publishedAt"]).to eq(base + 950)
   end
 
-  # A Float UID is hashed as its toFixed(0) text (1.5.0; 1.4.0 hashed Float#to_s), on the wire too.
   it "sends a Float UID's toFixed(0) hash on a real PUT" do
     sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
     context_config = ContextConfig.create

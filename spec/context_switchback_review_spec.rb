@@ -274,7 +274,6 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # A close a logger requests during a successful split publish is deferred, then run by that publish.
     it "runs a close deferred by a logger during a successful split publish" do
       sent = []
       context = nil
@@ -293,8 +292,6 @@ module ContextSwitchbackReviewSpec
       expect(context.closed?).to be(true)
     end
 
-    # Formatting a rejection is part of logging it: with no logger it never runs, and a message that
-    # raises is ignored like any other logger failure, so close still sends the rest.
     [false, true].each do |with_logger|
       it "keeps a rejection's raising message from failing close (logger: #{with_logger})" do
         sent = []
@@ -315,7 +312,6 @@ module ContextSwitchbackReviewSpec
           context.instance_variable_set(:@event_logger, logger)
         end
         expect { context.close }.not_to raise_error
-        # Formatted only for a logger to take, and only once.
         expect(formatted).to eq(with_logger ? 1 : 0)
         expect(sent.length).to eq(2)
         expect(context.closed?).to be(true)
@@ -509,8 +505,6 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # A rejected publish's error notification: the caller's deadline in the logger reaches the caller
-    # instead of the rejection, and the rejected request stays queued.
     it "propagates a caller Timeout from the logger of a rejected split publish" do
       sent = []
       logger = Object.new
@@ -539,45 +533,85 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    it "keeps the checked cluster key when an unrelated key can't be copied" do
-      bad_key = Class.new(String) { define_method(:dup) { raise "no dup" } }
-      bodies = []
-      raw_bodies = []
-      publisher = json_publisher(bodies, raw_bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        if event.goals
-          event.attributes.each do |a|
-            next unless a.value.is_a?(Hash)
+    [
+      ["raises", proc { raise "no dup" }],
+      ["returns the key itself", proc { self }]
+    ].each do |label, dup|
+      it "keeps the checked cluster key when an unrelated key's dup #{label}" do
+        bad_key = Class.new(String) { define_method(:dup, &dup) }
+        bodies = []
+        raw_bodies = []
+        publisher = json_publisher(bodies, raw_bodies)
+        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+          result = original.call(c, event)
+          if event.goals
+            event.attributes.each do |a|
+              next unless a.value.is_a?(Hash)
 
-            a.value.each_key do |k|
-              k.replace("city") if k == "unrelated" && !k.frozen?
+              a.value.each_key do |k|
+                k.replace("city") if k == "unrelated" && !k.frozen?
+              end
             end
           end
+          result
         end
-        result
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                                 attributes: {}, publisher: publisher)
+        clock.now = ANCHOR + 10
+        region = { Class.new(String).new("city") => +"Lisboa", bad_key.new("unrelated") => +"Porto" }
+        context.set_attribute("region", region)
+        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        context.set_attribute("region", { "city" => +"Faro" })
+        context.track("goal")
+        context.publish
+        expect(bodies.length).to eq(2)
+        expect(credited_region_cities(bodies)).to eq(["Lisboa"])
+        exposure_body = bodies.find { |body| body["exposures"] }
+        expect(raw_bodies.last.scan('"city"').length).to eq(1)
+        expect(exposure_body["attributes"].find { |a| a["name"] == "region" }["value"]).to include("unrelated" => "Porto")
       end
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                               attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      region = { Class.new(String).new("city") => +"Lisboa", bad_key.new("unrelated") => +"Porto" }
-      context.set_attribute("region", region)
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      context.set_attribute("region", { "city" => +"Faro" })
-      context.track("goal")
-      context.publish
-      expect(bodies.length).to eq(2)
-      expect(credited_region_cities(bodies)).to eq(["Lisboa"])
-      # The renamed key was the goal request's own: the exposure's body has one city, and keeps the
-      # uncopyable key's text.
-      exposure_body = bodies.find { |body| body["exposures"] }
-      expect(raw_bodies.last.scan('"city"').length).to eq(1)
-      expect(exposure_body["attributes"].find { |a| a["name"] == "region" }["value"]).to include("unrelated" => "Porto")
     end
 
-    # An uncopyable key is never shared: one whose to_s returns itself, or whose frozen? raises, gets
-    # a plain String of its text; one with no String text, or whose to_s raises, is left out of the copy.
+    # Copied keys keep the original wire fields: a key whose to_s names another key's Ruby text doesn't
+    # merge with it, so the cluster served is the one the original attribute serializes.
+    it "keeps distinct JSON keys distinct when copying keys whose to_s differs from their text" do
+      bodies = []
+      raw_bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" },
+                                           switchbackClusterValues: ["Lisboa"])],
+                               attributes: {}, publisher: json_publisher(bodies, raw_bodies))
+      clock.now = ANCHOR + 10
+      internal = Class.new(String) { define_method(:to_s) { "city" } }.new("internal")
+      other = Class.new(String) do
+        define_method(:to_s) { "internal" }
+        define_method(:dup) { raise "no dup" }
+      end.new("other")
+      region = { internal => +"Lisboa", other => +"Porto" }
+      expect(JSON.parse(region.to_json)).to eq("city" => "Lisboa", "internal" => "Porto")
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(bodies.length).to eq(1)
+      expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"])
+        .to eq("city" => "Lisboa", "internal" => "Porto")
+    end
+
+    it "copies keys whose to_s differs from their text as frozen keys that serialize as the originals" do
+      named = ->(text, json) { Class.new(String) { define_method(:to_s) { json } }.new(text) }
+      original = { named.call("a", "city") => +"Lisboa", named.call("b", "city") => +"Porto", "zone" => 1 }
+      copy = context_for_copy.send(:copy_attribute_value, original)
+      expect(copy.to_json).to eq(original.to_json)
+      expect(copy.keys.length).to eq(3)
+      copy.each_key do |key|
+        expect(original.keys.any? { |k| k.equal?(key) && !k.frozen? }).to be(false)
+        expect([key.frozen?, key.to_s.frozen?]).to eq([true, true])
+      end
+    end
+
+    # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.
     [
+      ["dup returns the key itself", proc { define_method(:dup) { self } }, true],
       ["to_s returns itself", proc { define_method(:to_s) { self } }, true],
       ["to_s returns a Symbol", proc { define_method(:to_s) { :unrelated } }, false],
       ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true],
@@ -1428,8 +1462,6 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
-    # A caller's deadline in the drop's error notification reaches the caller, and close sends nothing
-    # after it; the dropped exposure is already out of the queue, the goal still queued.
     it "propagates a caller Timeout from a dropped exposure's notification and sends nothing after it" do
       undupable = Class.new(Hash) { define_method(:dup) { raise "no dup" } }
       geo = undupable.new
@@ -2732,6 +2764,14 @@ module ContextSwitchbackReviewSpec
         expect(publisher.events[0].attributes.map { |a| [a.name, a.value] }).to eq([%w[city Lisboa]])
         expect(context.pending_count).to eq(0)
       end
+    end
+
+    it "trims ASCII control padding around a multibyte cluster name" do
+      context = create_context([switchback(1, "exp_sb", "cité")], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute("\u0001 cité\t\u001F", "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
     end
 
     it "keeps an attribute name with non-ASCII padding untrimmed, as String.trim does" do

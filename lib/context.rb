@@ -60,8 +60,6 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
-  # A logger sink's own network timeouts: notify_delivery ignores them.
-  SINK_TIMEOUTS = [Net::ReadTimeout, Net::OpenTimeout, Net::WriteTimeout, Resolv::ResolvTimeout].freeze
 
   # No publisher response pending classification (see publish_with_switchbacks).
   NO_RESPONSE = Object.new.freeze
@@ -74,7 +72,7 @@ class Context
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
   SAME_TEXT = String.instance_method(:eql?)
-  private_constant :SWITCHBACK, :SINK_TIMEOUTS, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
+  private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
                    :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
@@ -751,11 +749,11 @@ class Context
               raise
             end
           else
-            event, response, failure = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
-                                                                drop_rejected)
+            response, failure = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
+                                                         drop_rejected)
           end
 
-          if switchback_exposures && event
+          if switchback_exposures && failure
             # Rejected, already classified (once) by the helper; its events stay
             # queued. A caller's deadline in the logger reaches the caller.
             notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
@@ -972,7 +970,7 @@ class Context
             end
           end
         end
-        return [event, response, failure] if failed && !drop_rejected
+        return [response, failure] if failed && !drop_rejected
 
         # A caller's Timeout that interrupts the delivery notification (or a
         # non-StandardError such as Interrupt) reaches the caller before any
@@ -984,7 +982,7 @@ class Context
           notify_delivery(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
         end
       end
-      [nil, response]
+      [response, nil]
     end
 
     # A switchback publish's notification (a delivered or rejected request, a
@@ -999,9 +997,11 @@ class Context
 
       data = data.message if event == ContextEventLogger::EVENT_TYPE::ERROR
       @event_logger.handle_event(event, data)
-    rescue StandardError => e
-      raise if e.is_a?(Timeout::Error) && !SINK_TIMEOUTS.any? { |sink| e.is_a?(sink) }
-
+    rescue Net::ReadTimeout, Net::OpenTimeout, Net::WriteTimeout, Resolv::ResolvTimeout
+      nil
+    rescue Timeout::Error
+      raise
+    rescue StandardError
       nil
     end
 
@@ -2305,10 +2305,12 @@ class Context
     # methods, so a subclass overriding each_key, each_pair, replace or store
     # can't break the copy. The refill table starts as a native copy of the
     # Hash, cleared, so it keeps the default, default proc and identity mode.
-    # A key whose dup raises is replaced by a plain String of the text JSON
-    # writes for it (its to_s), so the body is unchanged but no key is shared
-    # with an earlier request, whose publisher could rename it into the
-    # checked path. One with no such text is left out of the copy.
+    # No mutable key is shared with an earlier request, whose publisher could
+    # rename it into the checked path, and none is copied through its own
+    # dup (which may return the key itself). A key is replaced by a plain
+    # String when the serializer writes its own text, and by a frozen
+    # CopiedKey when it writes another (the key's to_s). One with no JSON
+    # text is left out of the copy.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
@@ -2327,12 +2329,29 @@ class Context
     end
 
     COPY_HASH_KEY_FAILED = Object.new.freeze
-    private_constant :COPY_HASH_KEY_FAILED
+
+    # A frozen copy of a Hash key the serializer writes as other text: the
+    # key's own text, so it collides with the copy's other keys exactly as
+    # the original did (a plain String of its JSON text could merge two
+    # distinct fields), written to JSON as the original was.
+    class CopiedKey < String
+      def initialize(text, json_text)
+        super(text)
+        @json_text = json_text.freeze
+        freeze
+      end
+
+      def to_s
+        @json_text
+      end
+    end
+    private_constant :COPY_HASH_KEY_FAILED, :CopiedKey
 
     # Object's own is_a? and frozen?, which a key's class can't override.
     OBJECT_IS_A = Object.instance_method(:is_a?)
     OBJECT_FROZEN = Object.instance_method(:frozen?)
-    private_constant :OBJECT_IS_A, :OBJECT_FROZEN
+    STRING_EQUAL = String.instance_method(:==)
+    private_constant :OBJECT_IS_A, :OBJECT_FROZEN, :STRING_EQUAL
 
     def mutable_string_key?(key)
       OBJECT_IS_A.bind_call(key, String) && !OBJECT_FROZEN.bind_call(key)
@@ -2341,12 +2360,12 @@ class Context
     def copy_hash_key(key)
       return key unless mutable_string_key?(key)
 
-      begin
-        key.dup
-      rescue StandardError
-        text = key.to_s
-        text.is_a?(String) ? String.new(text) : COPY_HASH_KEY_FAILED
-      end
+      # The serializer writes the key as its to_s, unless it is a plain String
+      # with no methods of its own, whose to_s is itself.
+      json_text = key.to_s
+      return String.new(key) if STRING_EQUAL.bind_call(key, json_text)
+
+      CopiedKey.new(key, String.new(json_text))
     rescue StandardError
       COPY_HASH_KEY_FAILED
     end
@@ -2592,7 +2611,6 @@ class Context
       epoch.periods.delete(evicted)
     end
 
-    # Test seam.
     def switchback_slots
       @switchbacks&.slots || {}
     end
