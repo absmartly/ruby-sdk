@@ -576,11 +576,12 @@ module ContextSwitchbackReviewSpec
     end
 
     # An uncopyable key is never shared: one whose to_s returns itself, or whose frozen? raises, gets
-    # a plain String of its text; one with no String text is left out of the copy.
+    # a plain String of its text; one with no String text, or whose to_s raises, is left out of the copy.
     [
       ["to_s returns itself", proc { define_method(:to_s) { self } }, true],
       ["to_s returns a Symbol", proc { define_method(:to_s) { :unrelated } }, false],
-      ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true]
+      ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true],
+      ["to_s raises", proc { define_method(:to_s) { raise "no to_s" } }, false]
     ].each do |label, extra, kept|
       it "never shares an uncopyable key whose #{label}" do
         bad_key = Class.new(String) do
