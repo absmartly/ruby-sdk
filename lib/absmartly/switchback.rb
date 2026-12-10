@@ -178,21 +178,18 @@ module Absmartly
 
                     json_value(root_value)
         end
-        return nil if decoded.equal?(UNPUBLISHABLE)
+        return nil if decoded.nil?
 
         resolve_from(decoded, 1)
       end
 
-      # A root value with no JSON encoding: it keys no cluster.
-      UNPUBLISHABLE = Object.new.freeze
-      private_constant :UNPUBLISHABLE
-
       private
-        # The value's JSON encoding decoded back, or UNPUBLISHABLE when it has none.
+        # The value's JSON encoding decoded back, or nil (as JSON null keys no
+        # cluster) when it has none.
         def json_value(value)
           Switchback.attribute_json(value)
         rescue StandardError
-          UNPUBLISHABLE
+          nil
         end
 
         # The string's JSON encoding decoded back, or nil when it has none.

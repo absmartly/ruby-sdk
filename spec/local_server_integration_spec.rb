@@ -137,6 +137,7 @@ RSpec.describe "Local server integration (real HTTP)" do
     expect(goal_body["goals"].first["achievedAt"]).to eq(fixed)
     expect(exposure_body["goals"]).to be_nil
     expect(exposure_body["exposures"].map { |e| e["name"] }).to eq(["exp_sb"])
+    expect(exposure_body["exposures"].map { |e| e["exposedAt"] }).to eq([fixed])
     cities = ->(body) { body["attributes"].select { |a| a["name"] == "city" }.map { |a| a["value"] } }
     expect(cities.call(exposure_body)).to eq(["Lisboa"])
     expect(cities.call(goal_body)).to include("Faro")
@@ -184,6 +185,20 @@ RSpec.describe "Local server integration (real HTTP)" do
     expect(body["publishedAt"]).to eq(base + 789)
     expect(bodies.last["goals"].map { |g| g["achievedAt"] }).to eq([base + 900])
     expect(bodies.last["publishedAt"]).to eq(base + 950)
+  end
+
+  # A Float UID is hashed as its toFixed(0) text (1.5.0; 1.4.0 hashed Float#to_s), on the wire too.
+  it "sends a Float UID's toFixed(0) hash on a real PUT" do
+    sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev")
+    context_config = ContextConfig.create
+    context_config.set_unit("user_id", 125.75)
+    context = sdk.create_context(context_config)
+    context.wait_until_ready
+    context.track("payment", { value: 99 })
+    context.publish
+
+    body = JSON.parse(server.requests.find { |r| r[:method] == "PUT" }[:body])
+    expect(body["units"]).to eq([{ "type" => "user_id", "uid" => "BpBZt--EDwx0qBTskje27A" }])
   end
 
   it "performs a real GET /context and PUT /context against a local server" do

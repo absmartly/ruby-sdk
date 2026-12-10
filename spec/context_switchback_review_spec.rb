@@ -2701,9 +2701,10 @@ module ContextSwitchbackReviewSpec
       expect(count.call - before).to be <= 2 * 200 + 20
     end
 
-    # A cluster attribute name padded with any character String#strip removes at either end is the
-    # Collector's trimmed name (a leading NUL is left to strip, whose handling of it varies by Ruby).
-    ["city ", "city\t", "\tcity", "\ncity", "city\n", "\rcity\v", "city\0", "\fcity"].each do |padded|
+    # A cluster attribute name padded with any character Java's String.trim removes (U+0000 to U+0020)
+    # at either end is the Collector's trimmed name.
+    ["city ", "city\t", "\tcity", "\ncity", "city\n", "\rcity\v", "city\0", "\fcity", "\0city", "city\u001F",
+     "\u0001city"].each do |padded|
       it "serves a cluster set under the padded name #{padded.inspect}" do
         context = create_context([switchback], attributes: {})
         clock.now = ANCHOR + 10
@@ -2713,15 +2714,32 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # A leading NUL is trimmed where this Ruby's strip trims it (not on 2.7), as the published name is.
-    it "serves a cluster set under a name with a leading NUL where strip trims it" do
-      skip "this Ruby's strip keeps a leading NUL" unless "\0city".strip == "city"
+    # The Collector trims U+0000 to U+0020 from attribute names (Java's String.trim), so a same-millisecond
+    # write to "city\u001F" would win its last-write tie over the served "city": it is left out of the
+    # exposure's body, as a later "city" is.
+    ["city", "city\u001F"].each do |later|
+      it "publishes the served cluster when a same-millisecond write goes to #{later.inspect}" do
+        publisher = SwitchbackSpecSupport::Publisher.new
+        context = create_context([switchback], attributes: {}, publisher: publisher)
+        clock.now = ANCHOR + 10
+        context.set_attribute("city", "Lisboa")
+        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        context.set_attribute(later, "Faro")
+        context.publish
 
+        expect(publisher.events.length).to eq(1)
+        expect(publisher.events[0].exposures.map(&:name)).to eq(["exp_sb"])
+        expect(publisher.events[0].attributes.map { |a| [a.name, a.value] }).to eq([%w[city Lisboa]])
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
+    it "keeps an attribute name with non-ASCII padding untrimmed, as String.trim does" do
       context = create_context([switchback], attributes: {})
       clock.now = ANCHOR + 10
-      context.set_attribute("\0city", "Lisboa")
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      expect(context.pending_count).to eq(1)
+      context.set_attribute("city\u00A0", "Lisboa")
+      expect(context.treatment("exp_sb")).to eq(0)
+      expect(context.pending_count).to eq(0)
     end
 
     %i[ordinary switchback split].each do |path|

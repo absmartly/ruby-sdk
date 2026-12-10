@@ -67,9 +67,10 @@ class Context
   NO_RESPONSE = Object.new.freeze
   # The clock guard's interrupt mask, frozen so it is not allocated per read.
   DEFER_INTERRUPTS = { Object => :never }.freeze
-  # A character String#strip may remove at either end (a leading NUL only on
-  # some Rubies, so it is always left to strip).
-  EDGE_WHITESPACE = /\A[\0\t\n\v\f\r ]|[\0\t\n\v\f\r ]\z/.freeze
+  # Characters the Collector's String.trim removes from either end of a name:
+  # U+0000 to U+0020.
+  EDGE_WHITESPACE = /\A[\x00-\x20]|[\x00-\x20]\z/.freeze
+  EDGE_TRIM = /\A[\x00-\x20]+|[\x00-\x20]+\z/.freeze
   # Symbol#name (Ruby 3.0+) returns a cached frozen String; to_s allocates.
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
@@ -77,7 +78,7 @@ class Context
   private_constant :SWITCHBACK, :SINK_TIMEOUTS, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
-                   :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
+                   :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :EDGE_TRIM, :SYMBOL_NAME, :SAME_TEXT
 
   attr_reader :pending_count
 
@@ -821,7 +822,6 @@ class Context
         @exposures.shift(exposure_count) if @exposures.equal?(exposures)
         @achievements.shift(achievement_count) if @achievements.equal?(achievements)
         @pending_count = @exposures.size + @achievements.size
-        forget_switchback_exposures
       end
     end
 
@@ -830,23 +830,27 @@ class Context
     def remove_delivered((exposures, _, achievements, _), members)
       sent = Set.new.compare_by_identity.merge(members)
       @queue_mutex.synchronize do
-        @exposures.reject! { |e| sent.include?(e) } if @exposures.equal?(exposures)
+        if @exposures.equal?(exposures)
+          @exposures.reject! { |e| sent.include?(e) }
+          forget_switchback_exposures(members)
+        end
         @achievements.reject! { |g| sent.include?(g) } if @achievements.equal?(achievements)
         @pending_count = @exposures.size + @achievements.size
-        forget_switchback_exposures
       end
     end
 
-    # Drops the served state of switchback exposures no longer queued, so an
-    # ordinary publish returns to the single-request path. Caller holds
-    # @queue_mutex.
-    def forget_switchback_exposures
+    # Drops the served state of switchback exposures just dequeued, so an
+    # ordinary publish returns to the single-request path once none are
+    # queued. An exposure is attributed in the step that queues it, and a
+    # replaced queue clears every attribution (drop_if_failed), so the
+    # dequeued members are the only entries to drop (and remove_published,
+    # used only when none was attributed at the snapshot, has none). Caller
+    # holds @queue_mutex.
+    def forget_switchback_exposures(dequeued)
       switchback_exposures = @switchbacks&.exposures
       return if switchback_exposures.nil?
 
-      # compare_by_identity before adding: it would drop members added first.
-      queued = Set.new.compare_by_identity.merge(@exposures)
-      switchback_exposures.delete_if { |e, _| !queued.include?(e) }
+      dequeued.each { |e| switchback_exposures.delete(e) }
       @switchbacks.exposures = nil if switchback_exposures.empty?
     end
 
@@ -2375,13 +2379,13 @@ class Context
           text
         end
       end
-      # Stripped only when padded: strip allocates, and a long-running
+      # Trimmed only when padded: trimming allocates, and a long-running
       # context classifies its whole attribute history on each new period.
-      text.match?(EDGE_WHITESPACE) ? text.strip : text
+      text.match?(EDGE_WHITESPACE) ? text.gsub(EDGE_TRIM, "") : text
     rescue StandardError
-      # Invalid bytes have no JSON text (strip raises EncodingError on them,
-      # or ArgumentError when one leads), and a subclass's JSON may raise, so
-      # the name matches no path rather than failing the read.
+      # Invalid bytes have no JSON text (matching raises ArgumentError on
+      # them), and a subclass's JSON may raise, so the name matches no path
+      # rather than failing the read.
       nil
     end
 
