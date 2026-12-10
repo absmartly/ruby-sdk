@@ -2290,6 +2290,8 @@ class Context
         copy_hash_keys(copy)
       end
       copy
+    rescue Timeout::Error
+      raise
     rescue StandardError
       copies[value] = value
     end
@@ -2299,8 +2301,9 @@ class Context
     HASH_REPLACE = Hash.instance_method(:replace)
     HASH_CLEAR = Hash.instance_method(:clear)
     HASH_STORE = Hash.instance_method(:store)
-    HASH_SIZE = Hash.instance_method(:size)
-    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE, :HASH_SIZE
+    HASH_COMPARE_BY_IDENTITY = Hash.instance_method(:compare_by_identity?)
+    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE,
+                     :HASH_COMPARE_BY_IDENTITY
 
     # Gives a copied Hash its own mutable String keys, through Hash's own
     # methods, so a subclass overriding each_key, each_pair, replace or store
@@ -2311,9 +2314,9 @@ class Context
     # dup (which may return the key itself). A key is replaced by a plain
     # String when the serializer writes its own text, and by a frozen
     # CopiedKey when it writes another (the key's to_s). One with no JSON
-    # text is left out of the copy. When copied keys would merge (a key
-    # class redefining hash or eql?), the copy compares its keys by
-    # identity, so every field stays as published.
+    # text is left out of the copy. A copied key retains its original
+    # hash/eql? behavior, so fields stay distinct and the Hash's ordinary
+    # lookup semantics stay intact.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
@@ -2321,18 +2324,16 @@ class Context
       HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= mutable_string_key?(key) }
       return unless mutable
 
-      pairs = []
-      HASH_EACH_PAIR.bind_call(hash) do |key, item|
-        copied = copy_hash_key(key)
-        pairs << [copied, item] unless copied.equal?(COPY_HASH_KEY_FAILED)
-      end
+      identity = HASH_COMPARE_BY_IDENTITY.bind_call(hash)
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
-      pairs.each { |copied, item| HASH_STORE.bind_call(fresh, copied, item) }
-      if HASH_SIZE.bind_call(fresh) != pairs.size
-        fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash)).compare_by_identity
-        pairs.each { |copied, item| HASH_STORE.bind_call(fresh, copied, item) }
+      fresh.compare_by_identity if identity
+      HASH_EACH_PAIR.bind_call(hash) do |key, item|
+        copied = copy_hash_key(key, identity)
+        HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_HASH_KEY_FAILED)
       end
       HASH_REPLACE.bind_call(hash, fresh)
+    rescue Timeout::Error
+      raise
     rescue StandardError
       nil
     end
@@ -2344,10 +2345,28 @@ class Context
     # the original did (a plain String of its JSON text could merge two
     # distinct fields), written to JSON as the original was.
     class CopiedKey < String
-      def initialize(text, json_text)
+      STRING_HASH = String.instance_method(:hash)
+      STRING_EQL = String.instance_method(:eql?)
+
+      def initialize(text, json_text, original, identity)
         super(text)
         @json_text = json_text.freeze
+        @original_hash = original.hash if identity
+        @original_eql = original.method(:eql?) if identity
+        @identity = identity
         freeze
+      end
+
+      def hash
+        @identity ? @original_hash : STRING_HASH.bind_call(@json_text)
+      end
+
+      def eql?(other)
+        return @original_eql.call(other) if @identity
+
+        STRING_EQL.bind_call(@json_text, other.to_s)
+      rescue StandardError
+        false
       end
 
       def to_s
@@ -2359,23 +2378,26 @@ class Context
     # Object's own is_a? and frozen?, which a key's class can't override.
     OBJECT_IS_A = Object.instance_method(:is_a?)
     OBJECT_FROZEN = Object.instance_method(:frozen?)
-    STRING_EQUAL = String.instance_method(:==)
-    private_constant :OBJECT_IS_A, :OBJECT_FROZEN, :STRING_EQUAL
+    OBJECT_CLASS = Object.instance_method(:class)
+    private_constant :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS
 
     def mutable_string_key?(key)
-      OBJECT_IS_A.bind_call(key, String) && !OBJECT_FROZEN.bind_call(key)
+      OBJECT_IS_A.bind_call(key, String) &&
+        (!OBJECT_FROZEN.bind_call(key) || !OBJECT_CLASS.bind_call(key).equal?(String))
     end
 
-    def copy_hash_key(key)
+    def copy_hash_key(key, identity = false)
       return key unless mutable_string_key?(key)
 
       # The serializer writes the key as its to_s, unless it is a plain String
       # with no methods of its own, whose to_s is itself.
       json_text = key.to_s
       return COPY_HASH_KEY_FAILED unless OBJECT_IS_A.bind_call(json_text, String)
-      return String.new(key) if STRING_EQUAL.bind_call(key, json_text)
+      return String.new(json_text) if OBJECT_CLASS.bind_call(key).equal?(String) && !identity
 
-      CopiedKey.new(key, String.new(json_text))
+      CopiedKey.new(key, String.new(json_text), key, true)
+    rescue Timeout::Error
+      raise
     rescue StandardError
       COPY_HASH_KEY_FAILED
     end

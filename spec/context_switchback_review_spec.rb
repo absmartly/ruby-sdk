@@ -518,6 +518,22 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(2)
     end
 
+    it "propagates a caller Timeout from copying a split snapshot" do
+      deadline = Class.new(Timeout::Error)
+      sent = []
+      blocking = Class.new(String) do
+        define_method(:to_s) do
+          sleep 0.5
+          "billing"
+        end
+      end.new("billing")
+      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true)]))
+      context.set_attribute("billing", { blocking => +"pro" })
+      expect { Timeout.timeout(0.05, deadline) { context.publish } }.to raise_error(deadline)
+      expect(sent).to be_empty
+      expect(context.pending_count).to eq(2)
+    end
+
     it "propagates a caller Timeout subclass during a split delivery notification" do
       deadline = Class.new(Timeout::Error)
       sent = []
@@ -597,6 +613,14 @@ module ContextSwitchbackReviewSpec
         .to eq("city" => "Lisboa", "internal" => "Porto")
     end
 
+    it "isolates a frozen String subclass key whose to_s text can change" do
+      text = +"city"
+      key = Class.new(String) { define_method(:to_s) { text } }.new("city").freeze
+      copy = context_for_copy.send(:copy_attribute_value, { key => 1 })
+      text.replace("town")
+      expect(copy.to_json).to eq("{\"city\":1}")
+    end
+
     it "copies keys whose to_s differs from their text as frozen keys that serialize as the originals" do
       named = ->(text, json) { Class.new(String) { define_method(:to_s) { json } }.new(text) }
       original = { named.call("a", "city") => +"Lisboa", named.call("b", "city") => +"Porto", "zone" => 1 }
@@ -640,6 +664,29 @@ module ContextSwitchbackReviewSpec
         context.publish
         expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq(published)
       end
+    end
+
+    it "keeps a custom Hash serializer's ordinary lookup when copied keys would merge" do
+      region_class = Class.new(Hash) do
+        define_method(:to_json) { |_opts = nil| { "city" => self["city"] }.to_json }
+      end
+      key = Class.new(String) do
+        define_method(:hash) { object_id }
+        define_method(:eql?) { |other| equal?(other) }
+      end
+      region = region_class.new
+      region["city"] = +"Lisboa"
+      region[key.new("unrelated")] = +"Porto"
+      region[key.new("also-unrelated")] = +"Braga"
+      bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+      context.publish
+      expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq("city" => "Lisboa")
     end
 
     it "keeps the checked cluster when an earlier publisher renames keys that compare by identity" do
@@ -687,7 +734,7 @@ module ContextSwitchbackReviewSpec
       original[key.new("zone")] = 2
       copy = context_for_copy.send(:copy_attribute_value, original)
       expect(copy.class).to eq(original.class)
-      expect(copy.compare_by_identity?).to be(true)
+      expect(copy.compare_by_identity?).to be(false)
       expect(copy[:missing]).to eq("default missing")
       expect(copy.to_json).to eq(original.to_json)
     end
