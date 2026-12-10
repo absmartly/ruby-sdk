@@ -254,9 +254,7 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    # A logger that fails (its own sink timing out included) is ignored, as on the ordinary path: publish
-    # sends the rest and returns normally.
-    [RuntimeError.new("logger down"), Net::ReadTimeout.new].each do |error|
+    [RuntimeError.new("logger down"), Net::ReadTimeout.new, Net::OpenTimeout.new, Net::WriteTimeout.new].each do |error|
       it "ignores a logger raising #{error.class} during a split delivery notification" do
         sent = []
         callbacks = 0
@@ -270,6 +268,36 @@ module ContextSwitchbackReviewSpec
         expect { context.publish }.not_to raise_error
         expect(callbacks).to eq(2)
         expect(sent.length).to eq(2)
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
+    # Formatting a rejection is part of logging it: with no logger it never runs, and a message that
+    # raises is ignored like any other logger failure, so close still sends the rest.
+    [false, true].each do |with_logger|
+      it "keeps a rejection's raising message from failing close (logger: #{with_logger})" do
+        sent = []
+        logged = []
+        formatted = 0
+        failure = Class.new(StandardError) do
+          define_method(:message) do
+            formatted += 1
+            raise ArgumentError, "bad message"
+          end
+        end.new
+        response = Object.new
+        response.define_singleton_method(:exception) { failure }
+        context = split_publish_context(recording_publisher(sent, [response]))
+        if with_logger
+          logger = Object.new
+          logger.define_singleton_method(:handle_event) { |type, _data| logged << type }
+          context.instance_variable_set(:@event_logger, logger)
+        end
+        expect { context.close }.not_to raise_error
+        # Formatted only for a logger to take, and only once.
+        expect(formatted).to eq(with_logger ? 1 : 0)
+        expect(sent.length).to eq(2)
+        expect(context.closed?).to be(true)
         expect(context.pending_count).to eq(0)
       end
     end
@@ -288,14 +316,14 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
-    # A Timeout the logger starts and handles itself is the logger's own: publish sends the rest and
-    # returns normally, as the ordinary path does.
     it "lets a logger handle its own Timeout during a split delivery notification" do
       sent = []
+      callbacks = 0
       logger = Object.new
       logger.define_singleton_method(:handle_event) do |type, _data|
         next unless type == ContextEventLogger::EVENT_TYPE::PUBLISH
 
+        callbacks += 1
         begin
           Timeout.timeout(0.02) { sleep 0.3 }
         rescue Timeout::Error
@@ -307,6 +335,7 @@ module ContextSwitchbackReviewSpec
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       expect { context.publish }.not_to raise_error
       expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.25
+      expect(callbacks).to eq(2)
       expect(sent.length).to eq(2)
       expect(context.pending_count).to eq(0)
     end
@@ -344,7 +373,7 @@ module ContextSwitchbackReviewSpec
         clock.now = ANCHOR + 10
         region = region_class.new
         region["city"] = +"Lisboa"
-        region[other_key_class.new("other")] = +"Porto"
+        region[other_key_class.new("other")] = 1
         context.set_attribute("region", region)
         expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
         context.set_attribute("region", { "city" => +"Faro" })
@@ -441,8 +470,6 @@ module ContextSwitchbackReviewSpec
       expect(publisher.events.flat_map { |e| (e.exposures || []).map(&:name) }).to eq(["exp_unit"])
     end
 
-    # A caller deadline that interrupts a split request's delivery notification reaches the caller, and
-    # no later request is sent; the first request's known disposition stands.
     [true, false].each do |accepted|
       it "stops split dispatch when a delivery notification is cancelled (accepted: #{accepted})" do
         sent = []
@@ -461,6 +488,21 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    # A rejected publish's error notification: the caller's deadline in the logger reaches the caller
+    # instead of the rejection, and the rejected request stays queued.
+    it "propagates a caller Timeout from the logger of a rejected split publish" do
+      sent = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        sleep 0.5 if type == ContextEventLogger::EVENT_TYPE::ERROR
+      end
+      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: false, status: 503)]))
+      context.instance_variable_set(:@event_logger, logger)
+      expect { Timeout.timeout(0.05, Timeout::Error) { context.publish } }.to raise_error(Timeout::Error)
+      expect(sent.length).to eq(1)
+      expect(context.pending_count).to eq(2)
+    end
+
     it "propagates a caller Timeout subclass during a split delivery notification" do
       deadline = Class.new(Timeout::Error)
       sent = []
@@ -476,12 +518,11 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    # The cluster path's key in a later checked request stays the checked one when another key of the
-    # same Hash can't be copied.
     it "keeps the checked cluster key when an unrelated key can't be copied" do
       bad_key = Class.new(String) { define_method(:dup) { raise "no dup" } }
       bodies = []
-      publisher = json_publisher(bodies)
+      raw_bodies = []
+      publisher = json_publisher(bodies, raw_bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
         if event.goals
@@ -498,7 +539,7 @@ module ContextSwitchbackReviewSpec
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
                                attributes: {}, publisher: publisher)
       clock.now = ANCHOR + 10
-      region = { Class.new(String).new("city") => +"Lisboa", bad_key.new("unrelated") => 1 }
+      region = { Class.new(String).new("city") => +"Lisboa", bad_key.new("unrelated") => +"Porto" }
       context.set_attribute("region", region)
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
       context.set_attribute("region", { "city" => +"Faro" })
@@ -506,9 +547,13 @@ module ContextSwitchbackReviewSpec
       context.publish
       expect(bodies.length).to eq(2)
       expect(credited_region_cities(bodies)).to eq(["Lisboa"])
+      # The renamed key was the goal request's own: the exposure's body has one city, and keeps the
+      # uncopyable key's text.
+      exposure_body = bodies.find { |body| body["exposures"] }
+      expect(raw_bodies.last.scan('"city"').length).to eq(1)
+      expect(exposure_body["attributes"].find { |a| a["name"] == "region" }["value"]).to include("unrelated" => "Porto")
     end
 
-    # A publisher editing one switchback exposure's unit can't change another request's.
     it "keeps later switchback exposures' serving unit independent of earlier publisher edits" do
       units = []
       publisher = Object.new
@@ -531,7 +576,6 @@ module ContextSwitchbackReviewSpec
       expect(units).to eq([UNIT_TYPE, UNIT_TYPE])
     end
 
-    # The same holds for an overridden switchback's slots.
     it "keeps an overridden switchback's exposure unit independent of earlier publisher edits" do
       units = []
       publisher = Object.new
@@ -553,8 +597,6 @@ module ContextSwitchbackReviewSpec
       expect(units).to eq([UNIT_TYPE, UNIT_TYPE])
     end
 
-    # A switchback whose own name contains the period key separator still reads its bare-name slot (before
-    # the anchor) and its period slots, publishing as one with an ordinary name does.
     it "serves a switchback whose name contains the key separator as an ordinary-named one" do
       published = ["exp_sb", "exp\u001fsb"].map do |name|
         publisher = SwitchbackSpecSupport::Publisher.new
@@ -570,8 +612,6 @@ module ContextSwitchbackReviewSpec
       expect(published[0][1].length).to eq(1)
     end
 
-    # An unknown name equal to a period slot's internal key can't evict that slot: the switchback still
-    # exposes once in the period.
     it "keeps a live switchback period slot when an unknown name matching its key is looked up" do
       publisher = SwitchbackSpecSupport::Publisher.new
       context = create_context([switchback], publisher: publisher)
@@ -1344,6 +1384,31 @@ module ContextSwitchbackReviewSpec
       expect(errors).to include("Switchback exposure exp_sb dropped: its served cluster can't be published")
       expect(bodies.flat_map { |variants, _| variants || [] }).to be_empty
       expect(context.pending_count).to eq(0)
+    end
+
+    # A caller's deadline in the drop's error notification reaches the caller, and close sends nothing
+    # after it; the dropped exposure is already out of the queue, the goal still queued.
+    it "propagates a caller Timeout from a dropped exposure's notification and sends nothing after it" do
+      undupable = Class.new(Hash) { define_method(:dup) { raise "no dup" } }
+      geo = undupable.new
+      geo.store("city", +"Lisboa")
+      sent = []
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        sleep 0.5 if type == ContextEventLogger::EVENT_TYPE::ERROR
+      end
+      context = build_context(data_of([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })]),
+                              units: { UNIT_TYPE => UID }, provider: provider,
+                              publisher: recording_publisher(sent), logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("geo", geo)
+      context.treatment("exp_sb")
+      geo["city"].replace("Faro")
+      context.track("goal")
+      expect { Timeout.timeout(0.05, Timeout::Error) { context.close } }.to raise_error(Timeout::Error)
+      expect(sent).to be_empty
+      expect(context.closed?).to be(false)
+      expect(context.pending_count).to eq(1)
     end
 
     # Cluster attribute names are compared as their serialized text: a UTF-16 "city" set in the
@@ -2339,10 +2404,11 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    def json_publisher(bodies)
+    def json_publisher(bodies, raw_bodies = [])
       publisher = Object.new
       publisher.define_singleton_method(:publish) do |_c, event|
-        bodies << JSON.parse(DefaultContextEventSerializer.new.serialize(event))
+        raw_bodies << DefaultContextEventSerializer.new.serialize(event)
+        bodies << JSON.parse(raw_bodies.last)
         OpenStruct.new(success?: true)
       end
       publisher

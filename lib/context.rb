@@ -59,6 +59,9 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
+  # A logger sink's own I/O timeouts: notify_delivery ignores them.
+  SINK_TIMEOUTS = [Net::ReadTimeout, Net::OpenTimeout, Net::WriteTimeout].freeze
+
   # No publisher response pending classification (see publish_with_switchbacks).
   NO_RESPONSE = Object.new.freeze
   # The clock guard's interrupt mask, frozen so it is not allocated per read.
@@ -70,7 +73,7 @@ class Context
   SYMBOL_NAME = Symbol.method_defined?(:name)
   # String#eql? as defined by String, for a name a subclass may redefine it on.
   SAME_TEXT = String.instance_method(:eql?)
-  private_constant :SWITCHBACK, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
+  private_constant :SWITCHBACK, :SINK_TIMEOUTS, :SWITCHBACK_KEY_SEPARATOR, :SWITCHBACK_RETAINED_PERIODS,
                    :SWITCHBACK_ANCHOR_ALIGNMENT_MS, :SWITCHBACK_MAX_ANCHOR_MS, :SwitchbackEpoch, :SwitchbackState,
                    :SwitchbackEntry, :SwitchbackSnapshot, :NEEDS_CLOCK, :NO_RESPONSE,
                    :DEFER_INTERRUPTS, :EDGE_WHITESPACE, :SYMBOL_NAME, :SAME_TEXT
@@ -751,23 +754,23 @@ class Context
                                                                 drop_rejected)
           end
 
-          if event.nil?
-            # Each request was logged as it was delivered and dequeued by the
-            # helper; an empty batch (nothing but dropped exposures) too.
-            Thread.handle_interrupt(Object => :never) { claimed = take_close_pending } unless sealing
-            sealing ? [response, false] : response
-          elsif !switchback_exposures.nil?
-            # Rejected, already classified (once) by the helper; its events stay queued.
-            log_error(failure)
+          if switchback_exposures && event
+            # Rejected, already classified (once) by the helper; its events stay
+            # queued. A caller's deadline in the logger reaches the caller.
+            notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
             sealing ? [response, true, failure] : response
-          elsif (failed = publish_failed?(response))
+          elsif switchback_exposures.nil? && (failed = publish_failed?(response))
             failure = publish_failure(response, failed)
             log_error(failure)
             remove_published(sent) if drop_rejected
             sealing ? [response, true, failure] : response
           else
-            log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
-            remove_published(sent)
+            # Delivered. The helper already logged and dequeued each of its
+            # requests (an empty batch, nothing but dropped exposures, too).
+            unless event.nil?
+              log_event(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+              remove_published(sent)
+            end
             # Claim a deferred close while still holding the lock, so only this
             # successful publish can carry it out; a request made by another
             # thread after a rejected publish waits for its own success.
@@ -899,13 +902,12 @@ class Context
       attributes = publish_attributes(@attributes, roots)
       separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
-      events = []
-      # Each request's queued events, captured before the publisher sees (and
-      # may change) the request.
-      members = []
+      # [request, its queued events], the events captured before the publisher
+      # sees (and may change) the request.
+      requests = []
       unless batch_exposures.empty? && achievements.empty?
-        events << publish_event(published_at, units, attributes, batch_exposures, achievements)
-        members << batch_exposures + achievements
+        requests << [publish_event(published_at, units, attributes, batch_exposures, achievements),
+                     batch_exposures + achievements]
       end
       unattributable = nil
       separate&.each do |exposure, payload|
@@ -917,8 +919,7 @@ class Context
         served_units, served = payload
         # served_payload built fresh rows with copied values, so a publisher
         # changing them can't change the slot's cluster or a retry.
-        events << publish_event(published_at, served_units, served, [exposure], [])
-        members << [exposure]
+        requests << [publish_event(published_at, served_units, served, [exposure], []), [exposure]]
       end
       # Each dropped exposure is dequeued by identity (masked) just before its
       # own drop is logged: an interrupt in that callback can't leave it
@@ -926,12 +927,13 @@ class Context
       # for the next publish to report.
       unattributable&.each do |exposure|
         Thread.handle_interrupt(Object => :never) { remove_delivered(sent, [exposure]) }
-        log_error(StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
+        notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR,
+                        StandardError.new("Switchback exposure #{exposure.name} dropped: its served cluster can't be published"))
       end
       # Nothing else to send; the dropped exposures are already dequeued.
-      return [nil, nil] if events.empty?
+      return [nil, nil] if requests.empty?
 
-      events.each_with_index do |event, i|
+      requests.each do |event, queued|
         response = NO_RESPONSE
         failed = NO_RESPONSE
         # Set by publish_failed? in the expression that calls the response's
@@ -952,7 +954,7 @@ class Context
           failed = publish_failed?(response, inspection)
           failure = publish_failure(response, failed) if failed
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
-            remove_delivered(sent, members[i]) if !failed || drop_rejected
+            remove_delivered(sent, queued) if !failed || drop_rejected
             recorded = true
           end
         ensure
@@ -962,7 +964,7 @@ class Context
           failed = publish_failed?(response, inspection) unless response.equal?(NO_RESPONSE) || inspection[0]
           unless recorded || failed.equal?(NO_RESPONSE)
             Thread.handle_interrupt(DEFER_INTERRUPTS) do
-              remove_delivered(sent, members[i]) if !failed || drop_rejected
+              remove_delivered(sent, queued) if !failed || drop_rejected
             end
           end
         end
@@ -981,16 +983,20 @@ class Context
       [nil, response]
     end
 
-    # log_event for a split publish's per-request notification. A caller's
-    # Timeout::Error itself propagates so no later request is sent; a sink's
-    # Net::ReadTimeout and other logger failures are ignored, as log_event does.
+    # A switchback publish's notification (a delivered or rejected request, a
+    # dropped exposure): data is the event, or the error, formatted only when a
+    # logger takes it. A caller's deadline (Timeout::Error or a subclass) that
+    # interrupts the logger propagates, so no later request is sent. The
+    # logger's own failures are ignored, as log_event does, including a sink's
+    # Net I/O timeouts, which are indistinguishable from a caller's deadline
+    # raised with those classes.
     def notify_delivery(event, data)
       return if @event_logger.nil?
 
-      payload = event == ContextEventLogger::EVENT_TYPE::ERROR ? data.message : data
-      @event_logger.handle_event(event, payload)
+      data = data.message if event == ContextEventLogger::EVENT_TYPE::ERROR
+      @event_logger.handle_event(event, data)
     rescue StandardError => e
-      raise if e.is_a?(Timeout::Error) && !e.is_a?(Net::ReadTimeout)
+      raise if e.is_a?(Timeout::Error) && !SINK_TIMEOUTS.any? { |sink| e.is_a?(sink) }
 
       nil
     end
@@ -1371,8 +1377,6 @@ class Context
         !exposing.key?(assignment)
     end
 
-    # The cached slot an assignment was read from: a switchback period slot
-    # from the switchback state's slots, anything else from @assignment_cache.
     def cached_slot(assignment, experiment_name)
       key = assignment.switchback_key
       return @assignment_cache[experiment_name.to_s] if key.nil?
@@ -2297,8 +2301,10 @@ class Context
     # methods, so a subclass overriding each_key, each_pair, replace or store
     # can't break the copy. The refill table starts as a native copy of the
     # Hash, cleared, so it keeps the default, default proc and identity mode.
-    # A key that can't be copied (its dup raises) is kept as it is; the other
-    # keys are still copied, so a checked cluster path keeps its own key.
+    # A key whose dup raises is replaced by a plain String of the text JSON
+    # writes for it (its to_s), so the body is unchanged but no key is shared
+    # with an earlier request, whose publisher could rename it into the
+    # checked path. One with no such text is left out of the copy.
     def copy_hash_keys(hash)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
@@ -2322,7 +2328,12 @@ class Context
     def copy_hash_key(key)
       return key unless key.is_a?(String) && !key.frozen?
 
-      key.dup
+      begin
+        key.dup
+      rescue StandardError
+        text = key.to_s
+        text.is_a?(String) ? String.new(text) : COPY_HASH_KEY_FAILED
+      end
     rescue StandardError
       COPY_HASH_KEY_FAILED
     end
@@ -2558,7 +2569,7 @@ class Context
       epoch.periods.delete(evicted)
     end
 
-    # Test seam: the switchback period slots (empty without switchbacks).
+    # Test seam.
     def switchback_slots
       @switchbacks&.slots || {}
     end
