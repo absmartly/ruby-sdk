@@ -5,6 +5,7 @@ require "fiber"
 require "set"
 require "timeout"
 require "net/protocol"
+require "resolv"
 require_relative "hashing"
 require_relative "type_utils"
 require_relative "variant_assigner"
@@ -59,8 +60,8 @@ class Context
   # Returned by a variable walk that reached a switchback without a clock
   # reading: the walk starts again with one.
   NEEDS_CLOCK = Object.new.freeze
-  # A logger sink's own I/O timeouts: notify_delivery ignores them.
-  SINK_TIMEOUTS = [Net::ReadTimeout, Net::OpenTimeout, Net::WriteTimeout].freeze
+  # A logger sink's own network timeouts: notify_delivery ignores them.
+  SINK_TIMEOUTS = [Net::ReadTimeout, Net::OpenTimeout, Net::WriteTimeout, Resolv::ResolvTimeout].freeze
 
   # No publisher response pending classification (see publish_with_switchbacks).
   NO_RESPONSE = Object.new.freeze
@@ -988,7 +989,7 @@ class Context
     # logger takes it. A caller's deadline (Timeout::Error or a subclass) that
     # interrupts the logger propagates, so no later request is sent. The
     # logger's own failures are ignored, as log_event does, including a sink's
-    # Net I/O timeouts, which are indistinguishable from a caller's deadline
+    # network timeouts, which are indistinguishable from a caller's deadline
     # raised with those classes.
     def notify_delivery(event, data)
       return if @event_logger.nil?
@@ -2309,7 +2310,7 @@ class Context
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
       mutable = false
-      HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= key.is_a?(String) && !key.frozen? }
+      HASH_EACH_KEY.bind_call(hash) { |key| mutable ||= mutable_string_key?(key) }
       return unless mutable
 
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
@@ -2325,8 +2326,17 @@ class Context
     COPY_HASH_KEY_FAILED = Object.new.freeze
     private_constant :COPY_HASH_KEY_FAILED
 
+    # Object's own is_a? and frozen?, which a key's class can't override.
+    OBJECT_IS_A = Object.instance_method(:is_a?)
+    OBJECT_FROZEN = Object.instance_method(:frozen?)
+    private_constant :OBJECT_IS_A, :OBJECT_FROZEN
+
+    def mutable_string_key?(key)
+      OBJECT_IS_A.bind_call(key, String) && !OBJECT_FROZEN.bind_call(key)
+    end
+
     def copy_hash_key(key)
-      return key unless key.is_a?(String) && !key.frozen?
+      return key unless mutable_string_key?(key)
 
       begin
         key.dup

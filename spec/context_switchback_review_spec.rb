@@ -3,6 +3,7 @@
 require "switchback_support"
 require "timeout"
 require "net/protocol"
+require "resolv"
 
 # Switchback publish, clock and identity edge cases: clock re-entry, cancelled and rejected
 # split publishes, checked cluster values and allow-list identity.
@@ -254,7 +255,8 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    [RuntimeError.new("logger down"), Net::ReadTimeout.new, Net::OpenTimeout.new, Net::WriteTimeout.new].each do |error|
+    [RuntimeError.new("logger down"), Net::ReadTimeout.new, Net::OpenTimeout.new, Net::WriteTimeout.new,
+     Resolv::ResolvTimeout.new].each do |error|
       it "ignores a logger raising #{error.class} during a split delivery notification" do
         sent = []
         callbacks = 0
@@ -270,6 +272,25 @@ module ContextSwitchbackReviewSpec
         expect(sent.length).to eq(2)
         expect(context.pending_count).to eq(0)
       end
+    end
+
+    # A close a logger requests during a successful split publish is deferred, then run by that publish.
+    it "runs a close deferred by a logger during a successful split publish" do
+      sent = []
+      context = nil
+      calls = 0
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) do |type, _data|
+        next unless type == ContextEventLogger::EVENT_TYPE::PUBLISH
+
+        calls += 1
+        context.close if calls == 1
+      end
+      context = split_publish_context(recording_publisher(sent))
+      context.instance_variable_set(:@event_logger, logger)
+      context.publish
+      expect(sent.length).to eq(2)
+      expect(context.closed?).to be(true)
     end
 
     # Formatting a rejection is part of logging it: with no logger it never runs, and a message that
@@ -552,6 +573,26 @@ module ContextSwitchbackReviewSpec
       exposure_body = bodies.find { |body| body["exposures"] }
       expect(raw_bodies.last.scan('"city"').length).to eq(1)
       expect(exposure_body["attributes"].find { |a| a["name"] == "region" }["value"]).to include("unrelated" => "Porto")
+    end
+
+    # An uncopyable key is never shared: one whose to_s returns itself, or whose frozen? raises, gets
+    # a plain String of its text; one with no String text is left out of the copy.
+    [
+      ["to_s returns itself", proc { define_method(:to_s) { self } }, true],
+      ["to_s returns a Symbol", proc { define_method(:to_s) { :unrelated } }, false],
+      ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true]
+    ].each do |label, extra, kept|
+      it "never shares an uncopyable key whose #{label}" do
+        bad_key = Class.new(String) do
+          define_method(:dup) { raise "no dup" }
+          class_eval(&extra)
+        end.new("unrelated")
+        copy = context_for_copy.send(:copy_attribute_value, { "city" => +"Lisboa", bad_key => +"Porto" })
+        copied_key = copy.keys.find { |k| k.to_s == "unrelated" || k.equal?(bad_key) }
+        expect(copied_key.equal?(bad_key)).to be(false)
+        expect(copy.key?("unrelated")).to be(kept)
+        expect(copy["city"]).to eq("Lisboa")
+      end
     end
 
     it "keeps later switchback exposures' serving unit independent of earlier publisher edits" do
@@ -2402,6 +2443,10 @@ module ContextSwitchbackReviewSpec
           regions.reverse.find { |a| a["setAt"] == latest }&.dig("value", "city")
         end
       end
+    end
+
+    def context_for_copy
+      create_context([switchback], attributes: {})
     end
 
     def json_publisher(bodies, raw_bodies = [])
