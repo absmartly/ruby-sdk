@@ -1013,13 +1013,22 @@ class Context
       attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
         name = materialize_wire_field(name, :name, name) if roots && name.is_a?(String) && custom_wire_value?(name)
-        Attribute.new(name, snapshot_value(attribute.value), attribute.set_at)
+        value = if roots&.include?(cluster_name(name)) || custom_container_json?(attribute.value)
+          snapshot_value(attribute.value)
+        else
+          copy_attribute_value(attribute.value)
+        end
+        Attribute.new(name, value, attribute.set_at)
       end
     end
 
     # A value as the request will carry it. Custom JSON is rendered from the
     # caller's own object, before any copy, so its serializer sees exactly
-    # what it would see when published; any other value is copied.
+    # what it would see when published; any other value is copied. Rendered
+    # for every cluster source, and for any other attribute only when a
+    # String, Array or Hash in it has its own to_json (the one case the key
+    # copy could change what its serializer reads), so a publisher still
+    # receives a Time or Struct as the caller set it.
     def snapshot_value(value)
       return copy_attribute_value(value) unless custom_wire_value?(value)
 
@@ -1035,17 +1044,40 @@ class Context
 
       seen[value] = true
       case value
-      when String then own_method_owner(value, :to_json) != String.instance_method(:to_json).owner
+      when String then own_method_owner(value, :to_json) != STRING_TO_JSON_OWNER
       when Array
-        own_method_owner(value, :to_json) != Array.instance_method(:to_json).owner ||
+        own_method_owner(value, :to_json) != ARRAY_TO_JSON_OWNER ||
           value.any? { |item| custom_wire_value?(item, seen, depth + 1) }
       when Hash
-        own_method_owner(value, :to_json) != Hash.instance_method(:to_json).owner ||
+        own_method_owner(value, :to_json) != HASH_TO_JSON_OWNER ||
           value.any? { |key, item| custom_wire_value?(key, seen, depth + 1) || custom_wire_value?(item, seen, depth + 1) }
       when NilClass, TrueClass, FalseClass, Numeric, Symbol then false
       else true
       end
     end
+
+    # Whether an Array or Hash in value, to the depth the copy goes, has its
+    # own to_json: the one serializer the key copy could change (it may read
+    # the container by its keys). Strings and keys are written by their own
+    # text, which the copy keeps, so they aren't inspected.
+    def custom_container_json?(value, seen = nil, depth = 0)
+      return false unless value.is_a?(Array) || value.is_a?(Hash)
+      return false if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH || seen&.key?(value)
+
+      (seen ||= {}.compare_by_identity)[value] = true
+      if value.is_a?(Array)
+        own_method_owner(value, :to_json) != ARRAY_TO_JSON_OWNER ||
+          value.any? { |item| custom_container_json?(item, seen, depth + 1) }
+      else
+        own_method_owner(value, :to_json) != HASH_TO_JSON_OWNER ||
+          value.any? { |_key, item| custom_container_json?(item, seen, depth + 1) }
+      end
+    end
+
+    STRING_TO_JSON_OWNER = String.instance_method(:to_json).owner
+    ARRAY_TO_JSON_OWNER = Array.instance_method(:to_json).owner
+    HASH_TO_JSON_OWNER = Hash.instance_method(:to_json).owner
+    private_constant :STRING_TO_JSON_OWNER, :ARRAY_TO_JSON_OWNER, :HASH_TO_JSON_OWNER
 
     def materialize_wire_field(value, field, fallback)
       Absmartly::Switchback.attribute_json(value, field)

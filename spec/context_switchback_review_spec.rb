@@ -951,6 +951,48 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    it "renders a non-cluster attribute whose custom-JSON container is nested in a Hash or an Array" do
+      key = Class.new(String) { define_method(:to_s) { "city" } }.new("a")
+      inner = Class.new(Hash) { define_method(:to_json) { |*args| { "x" => self[key] }.to_json(*args) } }.new
+      inner[key] = +"v"
+      [{ "outer" => inner }, [inner]].each do |value|
+        rendered = context_for_copy.send(:publish_attributes, [Attribute.new("meta", value, 1)], Set["city"])
+        expect(rendered[0].value.to_json).to eq(value.to_json)
+      end
+    end
+
+    it "checks a cyclic or deeply nested non-cluster attribute without failing" do
+      cyclic = [+"x"]
+      cyclic << cyclic
+      deep = [+"x"]
+      10_000.times { deep = [deep] }
+      expect(context_for_copy.send(:custom_container_json?, cyclic)).to be(false)
+      expect(context_for_copy.send(:custom_container_json?, deep)).to be(false)
+    end
+
+    it "hands a publisher a non-cluster Time attribute as the caller set it" do
+      signup = Time.at(1_700_000_000).utc
+      received = []
+      history = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        received << event.attributes.find { |a| a.name == "signup" }&.value
+        history << event.attributes.find { |a| a.name == "history" }&.value
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.set_attribute("signup", signup)
+      context.set_attribute("history", [signup])
+      context.treatment("exp_sb")
+      context.track("goal")
+      context.publish
+      expect(received).to eq([signup])
+      expect(received[0]).to be_a(Time)
+      expect(history).to eq([[signup]])
+    end
+
     it "writes a checked cluster attribute's custom-JSON name as rendered when it was checked" do
       name_class = Class.new(String) do
         attr_accessor :wire
