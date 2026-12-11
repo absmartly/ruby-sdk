@@ -966,8 +966,17 @@ module ContextSwitchbackReviewSpec
       cyclic << cyclic
       deep = [+"x"]
       10_000.times { deep = [deep] }
+      # Shared but acyclic: each level holds the one below twice, so only the guard keeps the walk linear.
+      wide = [+"x"]
+      64.times { wide = [wide, wide] }
       expect(context_for_copy.send(:custom_container_json?, cyclic)).to be(false)
       expect(context_for_copy.send(:custom_container_json?, deep)).to be(false)
+      expect(Timeout.timeout(5) { context_for_copy.send(:custom_container_json?, wide) }).to be(false)
+    end
+
+    it "inspects a container whose method raises through Object's own method" do
+      list = Class.new(Array) { define_method(:method) { |_name| raise NameError, "no method" } }.new([+"x"])
+      expect(context_for_copy.send(:custom_container_json?, list)).to be(false)
     end
 
     it "hands a publisher a non-cluster Time attribute as the caller set it" do
