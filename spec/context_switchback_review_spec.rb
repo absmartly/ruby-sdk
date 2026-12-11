@@ -997,6 +997,55 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
+    it "preserves a per-instance custom JSON value in a non-cluster attribute" do
+      raw = Class.new(Hash) do
+        define_method(:to_json) { |*| '{"kind":"sanitized"}' }
+      end.new({ "kind" => "raw" })
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.set_attribute("meta", raw)
+      context.treatment("exp_sb")
+      context.track("goal")
+      context.publish
+      expect(bodies[0]["attributes"].find { |a| a["name"] == "meta" }["value"]).to eq("kind" => "sanitized")
+    end
+
+    it "isolates installed switchback keys on a goal-only publish" do
+      wire = +"city"
+      key = Class.new(String) { define_method(:to_s) { wire } }.new("city")
+      region = { key => +"Lisboa" }
+      publisher = json_publisher([])
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        row = event.attributes.find { |a| a.name == "region" }
+        row.value.keys.first.replace("town") if event.goals && row&.value&.keys&.first && !row.value.keys.first.frozen?
+        result
+      end
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: { "region" => region }, publisher: publisher)
+      context.track("goal")
+      context.publish
+      expect(key.to_s).to eq("city")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
+    it "propagates a caller Timeout from a raised split publish failure logger" do
+      deadline = Class.new(Timeout::Error)
+      sent = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) { |_c, _e| sent << true; raise IOError, "broken" }
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |_type, _data| sleep 0.5 }
+      context = split_publish_context(publisher)
+      context.instance_variable_set(:@event_logger, logger)
+      expect { Timeout.timeout(0.05, deadline) { context.publish } }.to raise_error(deadline)
+      expect(sent.length).to eq(1)
+      expect(context.pending_count).to eq(2)
+    end
+
     it "keeps the cluster the original JSON's last value names when key types share a name" do
       key = Class.new(String) { define_method(:to_s) { "city" } }.new("internal")
       region = { "city" => +"Porto" }

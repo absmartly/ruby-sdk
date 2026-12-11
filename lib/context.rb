@@ -738,7 +738,7 @@ class Context
             # With switchbacks served, the request gets its own attribute rows,
             # so a publisher editing them can't change a later period's
             # cluster; without, the rows are passed as in 1.4.0.
-            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes)
+            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes, switchback_source_roots)
             event = publish_event(now_millis, @units, attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
@@ -946,7 +946,7 @@ class Context
           begin
             response = @event_handler.publish(self, event)
           rescue StandardError => e
-            log_error(e)
+            notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, e)
             raise
           end
           # Predicates run under the caller's mask. Once one has started, a
@@ -1003,6 +1003,11 @@ class Context
       raise
     rescue StandardError
       nil
+    end
+
+    # Roots of every installed switchback source, including ones not yet exposed.
+    def switchback_source_roots
+      @state.index.each_value.filter_map { |entry| entry.switchback&.source_roots }.compact.reduce(&:merge) || Set.new
     end
 
     # Publisher-owned snapshots do not share attribute rows or copyable values
@@ -2298,6 +2303,8 @@ class Context
     def copy_attribute_value(value, copies = {}.compare_by_identity, depth = 0, keys: true)
       return value unless value.is_a?(String) || value.is_a?(Array) || value.is_a?(Hash)
       return value if value.frozen? && value.is_a?(String)
+      # Non-cluster values retain custom JSON objects for configured serializers.
+      return value if !keys && custom_wire_value?(value)
       return copies[value] if copies.key?(value)
       return value if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH
 
