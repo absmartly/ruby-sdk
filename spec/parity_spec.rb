@@ -43,25 +43,86 @@ RSpec.describe "JavaScript SDK parity" do
         expect(Hashing.to_utf8(cesu.force_encoding("UTF-8")).bytes).to eq(bytes)
       end
 
-      it "hashes #{value.inspect} in another encoding from its own bytes, as in v1.3.0" do
-        utf16 = value.encode("UTF-16LE")
-        expect(Hashing.hash_unit(utf16)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(utf16.b)))
+      # 1.4.0 hashed a non-UTF-8 string's own bytes.
+      it "hashes #{value.inspect} the same from UTF-16 and from CESU-8 bytes" do
+        expect(Hashing.hash_unit(value.encode("UTF-16LE"))).to eq(hash)
+        expect(Hashing.hash_unit(value.encode("UTF-16BE"))).to eq(hash)
+        cesu = value.encode("UTF-16BE").unpack("n*").map { |u| [u].pack("U") }.join.b
+        expect(Hashing.hash_unit(cesu.force_encoding("UTF-8"))).to eq(hash)
       end
     end
 
     it "replaces a lone surrogate in a UTF-16 string with U+FFFD" do
       utf16 = "ab".encode("UTF-16LE") + [0xD83D].pack("v").force_encoding("UTF-16LE") + "cd".encode("UTF-16LE")
       expect(Hashing.to_utf8(utf16).bytes).to eq(lone_surrogate_bytes)
+      expect(Hashing.hash_unit(utf16)).to eq(lone_surrogate_hash)
     end
 
     it "replaces a lone surrogate encoded as UTF-8 bytes with a single U+FFFD" do
       wtf8 = "ab\xED\xA0\xBDcd".dup.force_encoding("UTF-8")
       expect(Hashing.to_utf8(wtf8).bytes).to eq(lone_surrogate_bytes)
-      expect(Hashing.base64_url_no_padding(Digest::MD5.digest(Hashing.to_utf8(wtf8).b))).to eq(lone_surrogate_hash)
+      expect(Hashing.hash_unit(wtf8)).to eq(lone_surrogate_hash)
+    end
+
+    # Raw binary ids (a BINARY(16) column, a digest) are not text: they keep 1.4.0's raw-byte hash,
+    # so ids that differ in one byte never share a bucket.
+    it "hashes binary bytes that are not UTF-8 text from their own bytes" do
+      a = "\xFF\xFE\x01".b
+      b = "\xFE\xFF\x01".b
+      expect(Hashing.hash_unit(a)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(a)))
+      expect(Hashing.hash_unit(a)).not_to eq(Hashing.hash_unit(b))
+      rng = Random.new(7)
+      2_000.times do
+        x = rng.bytes(16).b
+        y = x.dup
+        y.setbyte(5, (y.getbyte(5) + 1) % 256)
+        expect(Hashing.hash_unit(x)).not_to eq(Hashing.hash_unit(y)), x.unpack1("H*")
+      end
+      # The same for raw bytes tagged US-ASCII.
+      x = "\xFF\xFE\x01".dup.force_encoding("US-ASCII")
+      y = "\xFE\xFF\x01".dup.force_encoding("US-ASCII")
+      expect(Hashing.hash_unit(x)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(x.b)))
+      expect(Hashing.hash_unit(x)).not_to eq(Hashing.hash_unit(y))
+      # to_utf8 itself still returns UTF-8 text, as in 1.4.0.
+      expect(Hashing.to_utf8(a).bytes).to eq([239, 191, 189, 239, 191, 189, 1])
+      expect(Hashing.to_utf8(x).encoding).to eq(Encoding::UTF_8)
+      # A lone surrogate written as bytes is still text, as JavaScript encodes it.
+      expect(Hashing.hash_unit("ab\xED\xA0\xBDcd".b)).to eq(lone_surrogate_hash)
+    end
+
+    # A valid string in an encoding Ruby cannot convert to UTF-8 keeps 1.4.0's own-bytes hash, so
+    # a context with such a unit still publishes.
+    it "hashes a string Ruby has no UTF-8 converter for from its own bytes" do
+      uid = [0xe0].pack("C").force_encoding("Windows-1258")
+      expect(uid.valid_encoding?).to be(true)
+      expect(Hashing.hash_unit(uid)).to eq(Hashing.base64_url_no_padding(Digest::MD5.digest(uid.b)))
+      config = ContextConfig.create
+      config.set_unit(:user_id, uid)
+      published = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) { |_c, e| published << e; OpenStruct.new(success?: true) }
+      json = '{"experiments":[]}'
+      data = DefaultContextDataDeserializer.new.deserialize(json, 0, json.length)
+      context = Context.create(Time.at(1_620_000_000), config, OpenStruct.new(data_future: data, success?: true), nil,
+                               publisher, nil, DefaultVariableParser.new,
+                               AudienceMatcher.new(DefaultAudienceDeserializer.new))
+      context.track("goal1", nil)
+      context.publish
+      expect(published.length).to eq(1)
+      expect(published[0].units.map(&:uid)).to eq([Hashing.base64_url_no_padding(Digest::MD5.digest(uid.b))])
+    end
+
+    # Text tagged US-ASCII or binary is read as its UTF-8 bytes, CESU-8 pairs included.
+    it "hashes US-ASCII- and binary-tagged bytes as the UTF-8 text they hold" do
+      expect(Hashing.hash_unit("\xC3\xA9".dup.force_encoding("US-ASCII"))).to eq(Hashing.hash_unit("\u00E9"))
+      cesu = "\u{1F600}".encode("UTF-16BE").unpack("n*").map { |u| [u].pack("U") }.join.b
+      expect(Hashing.hash_unit(cesu)).to eq(Hashing.hash_unit("\u{1F600}"))
     end
 
     it "replaces other invalid bytes with U+FFFD" do
-      expect(Hashing.to_utf8("a\xFFb".dup.force_encoding("UTF-8")).bytes).to eq([97, 239, 191, 189, 98])
+      invalid = "a\xFFb".dup.force_encoding("UTF-8")
+      expect(Hashing.to_utf8(invalid).bytes).to eq([97, 239, 191, 189, 98])
+      expect(Hashing.hash_unit(invalid)).to eq(Hashing.hash_unit("a\u{FFFD}b"))
     end
 
     it "assigns non-BMP units like the JavaScript VariantAssigner" do

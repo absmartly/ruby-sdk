@@ -274,6 +274,18 @@ RSpec.describe "Context assignment rules" do
       expect(context.treatment("exp_test_abc")).to eq(1)
     end
 
+    # 7.25 hashes as "7", as in the JavaScript SDK; Float#to_s ("7.25") lands on 0.
+    it "hashes a Float unit like its toFixed(0) text" do
+      [7.25, "7"].each do |uid|
+        context = create_context(context_data([split_rule("70/10/20")]), units: { session_id: uid },
+                                                                       attributes: { country: "US" })
+        expect(context.treatment("exp_test_abc")).to eq(2)
+      end
+      context = create_context(context_data([split_rule("70/10/20")]), units: { session_id: "7.25" },
+                                                                     attributes: { country: "US" })
+      expect(context.treatment("exp_test_abc")).to eq(0)
+    end
+
     it "assigns the only variant with a non-zero share" do
       context = create_context(context_data([split_rule("0/100/0")]), attributes: { country: "US" })
       expect(context.treatment("exp_test_abc")).to eq(1)

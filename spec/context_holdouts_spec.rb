@@ -39,7 +39,7 @@ module ContextHoldoutsSpec
                                       environments: [], variant: 1 }])
 
     let(:clock) { Time.at(1620000000000 / 1000) }
-    let(:now) { clock.to_i }
+    let(:now) { clock.to_i * 1000 }
     let(:variable_parser) { DefaultVariableParser.new }
     let(:audience_matcher) { AudienceMatcher.new(DefaultAudienceDeserializer.new) }
     let(:published) { [] }
@@ -136,6 +136,19 @@ module ContextHoldoutsSpec
       expect(context.peek_treatment("exp_holdout_in")).to eq(0)
       expect(context.treatment("exp_holdout_in")).to eq(0)
       expect(exposures_of(context)).to eq([holdout_exposure(11, "holdout_a", 0)])
+    end
+
+    # 7.25 hashes as "7", as in the JavaScript SDK; Float#to_s ("7.25") lands on arm 1.
+    it "hashes a Float unit like its toFixed(0) text for the holdout arm" do
+      arms = [7.25, "7", "7.25"].map do |uid|
+        published.clear
+        context = create_context(data_of([experiment(1, "exp_holdout_in", holdout_ids: [11])],
+                                         [holdout(11, "holdout_a", HOLDOUT_A, split: [0.5, 0.5])]),
+                                 units: { UNIT_TYPE => uid })
+        context.treatment("exp_holdout_in")
+        exposures_of(context).find { |e| e[1] == "holdout_a" }[3]
+      end
+      expect(arms).to eq([0, 0, 1])
     end
 
     it "exposes a not-held-out unit normally plus the holdout at arm 1" do
@@ -811,7 +824,7 @@ module ContextHoldoutsSpec
 
           refresh(context, data_of([experiment(1, "exp", holdout_ids: [11])],
                                    [holdout(11, "holdout_h", HOLDOUT_A, iteration: 2)]))
-          context.send(:cached_or_new_assignment, "exp", context.instance_variable_get(:@state)).tap do |current|
+          context.send(:cached_or_new_assignment, "exp", context.instance_variable_get(:@state), now).tap do |current|
             context.queue_exposure(current)
           end
         end
@@ -1318,6 +1331,34 @@ module ContextHoldoutsSpec
 
         2.times { expect(context.variable_value("my_var", "default")).to eq("treatment") }
         expect(exposures_of(context)).to eq([own, holdout_exposure(11, "holdout_override_var", 1, unit: "user_id")])
+      end
+
+      # A variable read cancelled while it queues an exposed override's late holdout exposure leaves the
+      # holdout unmarked, so the next read queues it once (it was marked before the enqueue).
+      it "keeps an override's late holdout exposure when the variable read is cancelled" do
+        exp = with_variables(experiment(1, "exp_override_cancel", unit_type: "user_id", holdout_ids: [11]), "my_var")
+        context = create_context(data_of([exp], [holdout(11, "holdout_override_cancel", HOLDOUT_B, unit_type: "user_id")]),
+                                 units: {}, overrides: { "exp_override_cancel" => 1 })
+        context.variable_value("my_var", "default")
+        context.set_unit("user_id", UID)
+
+        source, start = Context.instance_method(:enqueue_exposure).source_location
+        cancelled = Class.new(StandardError)
+        me = Thread.current
+        trace = TracePoint.new(:line) do |point|
+          next unless point.path == source && point.lineno == start + 1 && Thread.current.equal?(me)
+
+          trace.disable
+          Thread.new { me.raise(cancelled) }.join
+        end
+        trace.enable do
+          context.variable_value("my_var", "default")
+        rescue cancelled
+          nil
+        end
+        context.variable_value("my_var", "default")
+        holdouts = exposures_of(context).select { |e| e[1] == "holdout_override_cancel" }
+        expect(holdouts).to eq([holdout_exposure(11, "holdout_override_cancel", 1, unit: "user_id")])
       end
 
       it "stops entering the holdout path once an exposed override's holdouts are all exposed" do

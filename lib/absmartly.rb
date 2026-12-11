@@ -14,7 +14,7 @@ module Absmartly
   class << self
     attr_accessor :endpoint, :api_key, :application, :environment,
                   :connect_timeout, :connection_request_timeout, :retry_interval, :max_retries,
-                  :event_logger
+                  :event_logger, :application_version
 
     def configure_client
       yield self
@@ -51,6 +51,7 @@ module Absmartly
         @client_config.api_key = @api_key
         @client_config.application = @application
         @client_config.environment = @environment
+        @client_config.application_version = @application_version
         @client_config.connect_timeout = @connect_timeout
         @client_config.connection_request_timeout = @connection_request_timeout
         @client_config.retry_interval = @retry_interval

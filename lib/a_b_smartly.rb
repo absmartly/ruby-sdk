@@ -23,7 +23,7 @@ class ABSmartly
     ABSmartly.new(config)
   end
 
-  OPTIONS = %i[api_key application environment timeout retries context_event_logger].freeze
+  OPTIONS = %i[api_key application environment timeout retries context_event_logger application_version].freeze
 
   # Accepts either a config object (ABSmartlyConfig or anything that responds
   # like it) or an endpoint String with keyword options. Options are read from
@@ -80,7 +80,8 @@ class ABSmartly
       end
     end
 
-    def initialize_from_params(endpoint, api_key, application, environment, timeout, retries, event_logger)
+    def initialize_from_params(endpoint, api_key, application, environment, timeout, retries, event_logger,
+                               application_version = nil)
       raise ArgumentError.new("Missing required parameter: endpoint") if endpoint.nil? || endpoint.to_s.strip.empty?
       raise ArgumentError.new("Missing required parameter: api_key") if api_key.nil? || api_key.to_s.strip.empty?
       raise ArgumentError.new("Missing required parameter: application") if application.nil? || application.to_s.strip.empty?
@@ -100,6 +101,7 @@ class ABSmartly
       client_config.connect_timeout = timeout / 1000.0
       client_config.connection_request_timeout = timeout / 1000.0
       client_config.max_retries = retries
+      client_config.application_version = application_version
 
       @client = Client.create(client_config)
       @context_data_provider = DefaultContextDataProvider.new(@client)
@@ -114,7 +116,7 @@ class ABSmartly
 
   def create_context(config)
     validate_params(config)
-    Context.create(get_utc_format, config, @context_data_provider.context_data,
+    Context.create(SYSTEM_CLOCK, config, @context_data_provider.context_data,
                    @context_data_provider, @context_event_handler, @context_event_logger, @variable_parser,
                    AudienceMatcher.new(@audience_deserializer),
                    application: client_application, environment: client_environment)
@@ -122,7 +124,7 @@ class ABSmartly
 
   def create_context_async(config)
     validate_params(config)
-    context = Context.create_async(get_utc_format, config, @context_data_provider,
+    context = Context.create_async(SYSTEM_CLOCK, config, @context_data_provider,
                                    @context_event_handler, @context_event_logger, @variable_parser,
                                    AudienceMatcher.new(@audience_deserializer),
                                    application: client_application, environment: client_environment)
@@ -138,7 +140,7 @@ class ABSmartly
 
   def create_context_with(config, data)
     validate_params(config)
-    Context.create(get_utc_format, config, data,
+    Context.create(SYSTEM_CLOCK, config, data,
                    @context_data_provider, @context_event_handler, @context_event_logger, @variable_parser,
                    AudienceMatcher.new(@audience_deserializer),
                    application: client_application, environment: client_environment)
@@ -149,9 +151,8 @@ class ABSmartly
   end
 
   private
-    def get_utc_format
-      Time.now.utc.iso8601(3)
-    end
+    SYSTEM_CLOCK = -> { Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond) }
+    private_constant :SYSTEM_CLOCK
 
     # The application and environment names configured on the client seed the
     # audience evaluation map (the collector adds them server-side for publish).

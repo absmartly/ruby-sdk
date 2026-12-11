@@ -24,6 +24,7 @@ class JsonExpr
   attr_accessor :vars
 
   def initialize
+    in_operator = InOperator.new
     @operators = {
       "and": AndCombinator.new,
       "or": OrCombinator.new,
@@ -31,7 +32,10 @@ class JsonExpr
       "var": VarOperator.new,
       "null": NilOperator.new,
       "not": NotOperator.new,
-      "in": InOperator.new,
+      "in": in_operator,
+      # The same operator under the name the Elixir, C++, Rust and Scala SDKs
+      # use: [haystack, needle], identical to "in" in every case.
+      "contains": in_operator,
       "match": MatchOperator.new,
       "eq": EqualsOperator.new,
       "gt": GreaterThanOperator.new,
