@@ -136,39 +136,6 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    # A Hash subclass and an identity-compared Hash, whose keys dup doesn't copy: an earlier
-    # request's publisher renaming the key can't change a later exposure request.
-    { "a Hash subclass" => -> { Class.new(Hash).new }, "an identity-compared Hash" => -> { {}.compare_by_identity } }
-      .each do |kind, build|
-        it "keeps nested cluster keys of #{kind} independent across planned requests" do
-          bodies = []
-          publisher = json_publisher(bodies)
-          allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-            result = original.call(c, event)
-            if event.goals
-              event.attributes.each do |a|
-                a.value.each_key { |k| k.replace("other") unless k.frozen? } if a.value.is_a?(Hash)
-              end
-            end
-            result
-          end
-          context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                                   attributes: {}, publisher: publisher)
-          clock.now = ANCHOR + 10
-          region = build.call
-          # A String subclass key: a Hash (or subclass) copies only plain String keys itself.
-          region[Class.new(String).new("city")] = +"Lisboa"
-          context.set_attribute("region", region)
-          expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-          context.set_attribute("region", { "city" => +"Faro" })
-          context.track("goal")
-          context.publish
-          exposure_body = bodies.find { |b| b["exposures"] }
-          regions = exposure_body["attributes"].select { |a| a["name"] == "region" }.map { |a| a["value"] }
-          expect(regions.first).to eq("city" => "Lisboa")
-        end
-      end
-
     # An ordinary read cancelled while it commits its exposure (a Timeout, Thread#raise) never leaves the
     # assignment marked exposed with nothing queued: the retry queues it, once. 1.4.0 lost it. The
     # interrupt lands as the experiment's own exposure (1st) or its covered holdout's (2nd) is built,
@@ -357,50 +324,6 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
-    # A key refill that fails part-way (here an unrelated key whose dup raises; Jervasion's case was a
-    # Hash subclass whose default needs a key) keeps the copied cluster value, so the goal callback
-    # can't change the later exposure's. A Hash subclass whose default needs a key is copied too.
-    # Subclasses overriding the Hash methods the copy uses (each_pair, each_key, replace, default_proc)
-    # don't change it: the copy calls Hash's own.
-    [
-      ["an unrelated key whose dup raises", Hash, Class.new(String) { define_method(:dup) { raise "no dup" } }],
-      ["a Hash subclass whose default needs a key",
-       Class.new(Hash) { define_method(:default) { |key| super(key) } }, Class.new(String)],
-      ["a Hash subclass whose each_pair yields nothing",
-       Class.new(Hash) { define_method(:each_pair) { |&_block| self } }, Class.new(String)],
-      ["a Hash subclass whose each_key yields nothing",
-       Class.new(Hash) { define_method(:each_key) { |&_block| [].each } }, Class.new(String)],
-      ["a Hash subclass whose replace raises",
-       Class.new(Hash) { define_method(:replace) { |_other| raise "no replace" } }, Class.new(String)],
-      ["a Hash subclass whose default_proc raises",
-       Class.new(Hash) { define_method(:default_proc) { raise "no default_proc" } }, Class.new(String)]
-    ].each do |label, region_class, other_key_class|
-      it "keeps copied cluster values when copying the keys meets #{label}" do
-        bodies = []
-        publisher = json_publisher(bodies)
-        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-          result = original.call(c, event)
-          if event.goals
-            event.attributes.each { |a| a.value["city"].replace("Porto") if a.value.is_a?(Hash) && a.value["city"] }
-          end
-          result
-        end
-        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                                 attributes: {}, publisher: publisher)
-        clock.now = ANCHOR + 10
-        region = region_class.new
-        region["city"] = +"Lisboa"
-        region[other_key_class.new("other")] = 1
-        context.set_attribute("region", region)
-        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-        context.set_attribute("region", { "city" => +"Faro" })
-        context.track("goal")
-        context.publish
-        expect(bodies.length).to eq(2)
-        expect(credited_region_cities(bodies)).to eq(["Lisboa"])
-      end
-    end
-
     # Cancelled after the publisher returned but before success? ran: the ensure inspects the accepted
     # response once and dequeues it, so the goal isn't sent again.
     it "does not resend an accepted request cancelled before its inspection started" do
@@ -518,7 +441,7 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(2)
     end
 
-    it "propagates a caller Timeout from copying a split snapshot" do
+    it "propagates a caller Timeout from checking a split batch's cluster" do
       deadline = Class.new(Timeout::Error)
       sent = []
       armed = false
@@ -556,48 +479,9 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    [
-      ["raises", proc { raise "no dup" }],
-      ["returns the key itself", proc { self }]
-    ].each do |label, dup|
-      it "keeps the checked cluster key when an unrelated key's dup #{label}" do
-        bad_key = Class.new(String) { define_method(:dup, &dup) }
-        bodies = []
-        raw_bodies = []
-        publisher = json_publisher(bodies, raw_bodies)
-        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-          result = original.call(c, event)
-          if event.goals
-            event.attributes.each do |a|
-              next unless a.value.is_a?(Hash)
-
-              a.value.each_key do |k|
-                k.replace("city") if k == "unrelated" && !k.frozen?
-              end
-            end
-          end
-          result
-        end
-        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                                 attributes: {}, publisher: publisher)
-        clock.now = ANCHOR + 10
-        region = { Class.new(String).new("city") => +"Lisboa", bad_key.new("unrelated") => +"Porto" }
-        context.set_attribute("region", region)
-        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-        context.set_attribute("region", { "city" => +"Faro" })
-        context.track("goal")
-        context.publish
-        expect(bodies.length).to eq(2)
-        expect(credited_region_cities(bodies)).to eq(["Lisboa"])
-        exposure_body = bodies.find { |body| body["exposures"] }
-        expect(raw_bodies.last.scan('"city"').length).to eq(1)
-        expect(exposure_body["attributes"].find { |a| a["name"] == "region" }["value"]).to include("unrelated" => "Porto")
-      end
-    end
-
-    # Copied keys keep the original wire fields: a key whose to_s names another key's Ruby text doesn't
-    # merge with it, so the cluster served is the one the original attribute serializes.
-    it "keeps distinct JSON keys distinct when copying keys whose to_s differs from their text" do
+    # A key whose to_s names another key's Ruby text doesn't merge with it: the cluster served and the
+    # body published are the ones the caller's attribute serializes.
+    it "keeps distinct JSON keys distinct when keys' to_s differs from their text" do
       bodies = []
       raw_bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" },
@@ -619,36 +503,6 @@ module ContextSwitchbackReviewSpec
       expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"])
         .to eq("city" => "Lisboa", "internal" => "Porto")
     end
-
-    it "isolates a frozen plain String key with a mutable singleton to_s" do
-      text = +"city"
-      key = +"city"
-      key.define_singleton_method(:to_s) { text }
-      key.freeze
-      copy = context_for_copy.send(:copy_attribute_value, { key => 1 })
-      text.replace("town")
-      expect(copy.to_json).to eq("{\"city\":1}")
-    end
-
-    it "isolates a frozen String subclass key whose to_s text can change" do
-      text = +"city"
-      key = Class.new(String) { define_method(:to_s) { text } }.new("city").freeze
-      copy = context_for_copy.send(:copy_attribute_value, { key => 1 })
-      text.replace("town")
-      expect(copy.to_json).to eq("{\"city\":1}")
-    end
-
-    it "copies keys whose to_s differs from their text as frozen plain Strings of their JSON text" do
-      named = ->(text, json) { Class.new(String) { define_method(:to_s) { json } }.new(text) }
-      original = { named.call("a", "city") => +"Lisboa", named.call("b", "zone") => +"Porto", "tier" => 1 }
-      copy = context_for_copy.send(:copy_attribute_value, original)
-      expect(copy.to_json).to eq(original.to_json)
-      copy.each_key do |key|
-        expect(original.keys.any? { |k| k.equal?(key) && !k.frozen? }).to be(false)
-        expect([key.class, key.frozen?]).to eq([String, true])
-      end
-    end
-
     {
       "hash and eql? are by identity" => lambda do |key|
         { key.call("x", "zone") => +"Porto", key.call("x", "city") => +"Lisboa" }
@@ -681,30 +535,7 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    it "keeps distinct wire fields for same-text keys with different to_s values" do
-      key = Class.new(String) do
-        define_method(:to_s) { @wire }
-        attr_writer :wire
-      end
-      first = key.new("same"); first.wire = "zone"
-      second = key.new("same"); second.wire = "city"
-      original = {}.compare_by_identity
-      original[first] = +"Porto"
-      original[second] = +"Lisboa"
-      copy = context_for_copy.send(:copy_attribute_value, original)
-      expect(JSON.parse(copy.to_json)).to eq("zone" => "Porto", "city" => "Lisboa")
-      expect(copy.keys.map(&:to_s)).to eq(%w[zone city])
-      expect(copy.keys.map { |k| k.frozen? }).to all(be(true))
-    end
-
-    it "propagates a Timeout raised while materializing a custom wire value" do
-      context = context_for_copy
-      deadline = Class.new(Timeout::Error)
-      allow(Absmartly::Switchback).to receive(:attribute_json).and_raise(deadline)
-      expect { context.send(:materialize_wire_field, Object.new, :value, nil) }.to raise_error(deadline)
-    end
-
-    it "keeps a custom Hash serializer's ordinary lookup when copied keys would merge" do
+    it "keeps a custom Hash serializer's ordinary lookup with identity-compared keys" do
       region_class = Class.new(Hash) do
         # A freshly allocated key each call, so the lookup can't succeed by identity.
         define_method(:to_json) { |_opts = nil| { "city" => self[String.new("city")] }.to_json }
@@ -726,80 +557,6 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
       context.publish
       expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq("city" => "Lisboa")
-    end
-
-    it "keeps the checked cluster when an earlier publisher renames keys that compare by identity" do
-      bodies = []
-      raw_bodies = []
-      publisher = json_publisher(bodies, raw_bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        if event.goals
-          event.attributes.each do |a|
-            next unless a.value.is_a?(Hash)
-
-            a.value.each_key { |k| k.replace("city") if k == "unrelated" && !k.frozen? }
-          end
-        end
-        result
-      end
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                               attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      identity_key = Class.new(String) do
-        define_method(:hash) { object_id }
-        define_method(:eql?) { |other| equal?(other) }
-      end
-      region = { identity_key.new("city") => +"Lisboa", identity_key.new("unrelated") => +"Porto",
-                 identity_key.new("unrelated") => +"Braga" }
-      context.set_attribute("region", region)
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      context.set_attribute("region", { "city" => +"Faro" })
-      context.track("goal")
-      context.publish
-      expect(bodies.length).to eq(2)
-      expect(credited_region_cities(bodies)).to eq(["Lisboa"])
-      expect(raw_bodies.last.scan('"city"').length).to eq(1)
-      expect(region.keys.map(&:to_s)).to eq(%w[city unrelated unrelated])
-    end
-
-    # The same for a custom-JSON root's copied key, which also keeps its own text.
-    [["a plain Hash", false], ["a custom-JSON Hash", true]].each do |label, custom|
-      it "copies a key's JSON text without freezing or sharing the key's own to_s (#{label})" do
-        text = +"zone"
-        key = Class.new(String) { define_method(:to_s) { text } }.new("other")
-        original = { key => 1 }
-        original.define_singleton_method(:to_json) { |*| transform_keys(&:to_s).to_json } if custom
-        copy = context_for_copy.send(:copy_attribute_value, original)
-        expect(text.frozen?).to be(false)
-        expect(copy.keys[0].to_s).to eq("zone")
-        expect(copy.keys[0].to_s.equal?(text)).to be(false)
-        text.replace("town")
-        expect(copy.to_json).to eq('{"zone":1}')
-      end
-    end
-
-    it "keeps the class, default and comparison mode of a copied Hash" do
-      key = Class.new(String) { define_method(:to_s) { "zone" } }
-      original = Class.new(Hash).new { |_h, k| "default #{k}" }
-      original[key.new("internal")] = 1
-      identity = Class.new(Hash).new.compare_by_identity
-      identity[key.new("internal")] = 2
-      [original, identity].each do |hash|
-        copy = context_for_copy.send(:copy_attribute_value, hash)
-        expect([copy.class, copy.compare_by_identity?]).to eq([hash.class, hash.compare_by_identity?])
-        expect(copy.to_json).to eq(hash.to_json)
-      end
-      expect(context_for_copy.send(:copy_attribute_value, original)[:missing]).to eq("default missing")
-    end
-
-    it "keeps a field whose key overrides method" do
-      town = +"town"
-      town.define_singleton_method(:method) { |_name| raise NameError, "no method" }
-      town.freeze
-      original = { Class.new(String).new("city") => +"Lisboa", town => +"Faro" }
-      copy = context_for_copy.send(:copy_attribute_value, original)
-      expect(JSON.parse(copy.to_json)).to eq("city" => "Lisboa", "town" => "Faro")
     end
 
     it "keeps a frozen plain key, so an identity serializer's lookup by it still finds its field" do
@@ -882,64 +639,10 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(2)
     end
 
-    it "keeps a frozen plain key itself, and copies one with its own to_s" do
-      plain = "city"
-      custom = +"zone"
-      custom.define_singleton_method(:to_s) { "zone" }
-      custom.freeze
-      copy = context_for_copy.send(:copy_attribute_value, { plain => 1, custom => 2 })
-      expect(copy.keys[0]).to equal(plain)
-      expect(copy.keys[1]).not_to equal(custom)
-      expect(copy.to_json).to eq('{"city":1,"zone":2}')
-    end
-
-    it "copies a frozen plain key overriding method and its own to_s, keeping its field" do
-      town = +"internal"
-      town.define_singleton_method(:method) { |_name| raise NameError, "no method" }
-      town.define_singleton_method(:to_s) { "town" }
-      town.freeze
-      original = {}.compare_by_identity
-      original[Class.new(String).new("city")] = +"Lisboa"
-      original[town] = +"Faro"
-      copy = context_for_copy.send(:copy_attribute_value, original)
-      expect(JSON.parse(copy.to_json)).to eq(JSON.parse(original.to_json))
-      expect(copy.keys).not_to include(satisfy { |k| k.equal?(town) })
-    end
-
-    it "detects a custom-JSON value whose method raises" do
-      value = +"city"
-      value.define_singleton_method(:method) { |_name| raise NameError, "no method" }
-      value.define_singleton_method(:to_json) { |*| '"zone"' }
-      expect(context_for_copy.send(:custom_wire_value?, value)).to be(true)
-    end
-
-    it "copies a checked custom-JSON value whose rendering fails, sharing nothing" do
-      region = { +"city" => +"Lisboa" }
-      region.define_singleton_method(:to_json) { |*| raise "render failed" }
-      snapshot = context_for_copy.send(:snapshot_value, region)
-      expect(snapshot).not_to equal(region)
-      expect(snapshot["city"]).not_to equal(region["city"])
-    end
-
     it "propagates a caller Timeout from a cluster name's JSON" do
       deadline = Class.new(Timeout::Error)
       name = Class.new(String) { define_method(:to_json) { |*| raise deadline } }.new("city")
       expect { context_for_copy.send(:cluster_name, name) }.to raise_error(deadline)
-    end
-
-    it "keeps a period's checked custom-JSON value as rendered, whatever the caller changes later" do
-      text = +"Lisboa"
-      region = Object.new
-      region.define_singleton_method(:to_json) { |*| { "city" => text }.to_json }
-      bodies = []
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                               attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      context.set_attribute("region", region)
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      slot = context.send(:switchback_slots).values.find(&:switchback)
-      text.replace("Faro")
-      expect(slot.serving_attributes.find { |a| a.name == "region" }.value).to eq("city" => "Lisboa")
     end
 
     # A non-cluster attribute keeps its own keys, so a serializer reading by them finds them as set.
@@ -1113,63 +816,6 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
-    # The edit rewrites the wire text a key's to_s returns, found by the row's published name, as a
-    # configured serializer normalizing outbound keys would.
-    [["goal-only", false, 0], ["split, in the batch request", true, 0], ["split, in the fallback request", true, 1]]
-      .each do |label, split, edited_request|
-      it "keeps another installed switchback's key when a configured serializer edits it (#{label})" do
-        wire = +"city"
-        key = Class.new(String) { define_method(:to_s) { wire } }.new("city")
-        requests = 0
-        edit = lambda do |event|
-          index = requests
-          requests += 1
-          next unless index == edited_request
-
-          row = event.attributes.find { |a| a.name.to_s == "region" }
-          row.value.each_key { |k| k.to_s.replace("town") if k.to_s == "city" && !k.to_s.frozen? }
-        end
-        puts = []
-        context = create_context([switchback, switchback(2, "exp_region", "region/city")], attributes: {},
-                                 publisher: configured_client_publisher(stamping_serializer(edit), puts))
-        clock.now = ANCHOR + 10
-        context.set_attribute("city", +"Lisboa")
-        context.set_attribute("region", { key => +"Lisboa" })
-        if split
-          context.treatment("exp_sb")
-          context.set_attribute("city", +"Faro")
-        end
-        context.track("goal")
-        context.publish
-        expect(requests).to eq(split ? 2 : 1)
-        expect(wire).to eq("city")
-        expect(context.treatment("exp_region")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-        expect(context.pending_count).to eq(1)
-      end
-    end
-
-    it "keeps a typed metadata Hash's siblings independent across split requests" do
-      meta = { "at" => Time.at(0).utc, "data" => +"original" }
-      bodies = []
-      publisher = json_publisher(bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        event.attributes.find { |a| a.name == "meta" }.value["data"].replace("changed") if event.goals
-        result
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      context.set_attribute("meta", meta)
-      context.treatment("exp_sb")
-      context.set_attribute("city", +"Faro")
-      context.track("goal")
-      context.publish
-      expect(bodies.length).to eq(2)
-      expect(bodies.map { |b| b["attributes"].find { |a| a["name"] == "meta" }["value"]["data"] }).to eq(%w[original original])
-      expect(meta["data"]).to eq("original")
-    end
-
     it "keeps an installed root Array's per-instance JSON on a goal-only publish" do
       city = [+"raw"]
       city.define_singleton_method(:to_json) { |*| '"Lisboa"' }
@@ -1194,40 +840,6 @@ module ContextSwitchbackReviewSpec
       context.track("goal")
       expect { context.publish }.not_to raise_error
       expect(raw_bodies.last).to include('"value":{"city":"Lisboa"}')
-    end
-
-    # A custom-JSON installed root's changing keys are replaced by their own text, so its serializer still
-    # finds them and an earlier publisher's rename can't reach the caller's Hash or the next read.
-    [
-      ["a Hash subclass's to_json", false],
-      ["a singleton to_json", true]
-    ].each do |label, singleton|
-      it "keeps a custom-JSON installed root's keys from a goal-only publisher rename (#{label})" do
-        key = Class.new(String).new("city")
-        writer = ->(hash) { hash.transform_keys(&:to_s).to_json }
-        region = singleton ? {} : Class.new(Hash) { define_method(:to_json) { |*| writer.call(self) } }.new
-        region.define_singleton_method(:to_json) { |*| writer.call(self) } if singleton
-        region[key] = +"Lisboa"
-        publisher = json_publisher([])
-        copied_frozen = nil
-        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-          result = original.call(c, event)
-          row = event.attributes.find { |a| a.name.to_s == "region" }
-          copied_frozen = row.value.keys.all?(&:frozen?) if event.goals
-          row.value.each_key { |k| k.replace("town") if k == "city" && !k.frozen? } if event.goals
-          result
-        end
-        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                                 attributes: {}, publisher: publisher)
-        clock.now = ANCHOR + 10
-        context.set_attribute("region", region)
-        context.track("goal")
-        context.publish
-        expect(copied_frozen).to be(true)
-        expect(key).to eq("city")
-        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-        expect(context.pending_count).to eq(1)
-      end
     end
 
     # A custom-JSON installed root whose serializer writes key.to_s publishes the same field as the
@@ -1286,24 +898,8 @@ module ContextSwitchbackReviewSpec
       expect(region).to eq("configuredEpochMs" => 42)
     end
 
-    # An installed root whose class overrides method or singleton_methods is still inspected through
-    # Object's own, so it is copied, not handed out as the caller's object.
-    %i[method singleton_methods].each do |overridden|
-      it "copies an installed root whose class overrides #{overridden}" do
-        region = Class.new(Hash) do
-          define_method(overridden) { |*| raise "no #{overridden}" }
-          define_method(:to_json) { |*args| { "city" => self["city"] }.to_json(*args) }
-        end.new
-        region["city"] = +"Lisboa"
-        copy = context_for_copy.send(:copy_attribute_value, region)
-        expect(copy).not_to equal(region)
-        expect(copy.to_json).to eq('{"city":"Lisboa"}')
-        expect(copy["city"]).not_to equal(region["city"])
-      end
-    end
-
-    # An installed root's copy keeps fields its keys' own comparison keeps apart, and a hook from a module
-    # the value was extended with: both through a real Client on a goal-only close.
+    # An installed root is published as set: fields its keys' own comparison keeps apart, and a hook
+    # from a module the value was extended with, through a real Client on a goal-only close.
     it "keeps distinct custom-JSON fields whose keys share their own text" do
       key_class = Class.new(String) do
         attr_accessor :wire
@@ -1346,20 +942,8 @@ module ContextSwitchbackReviewSpec
       expect(context.closed?).to be(true)
     end
 
-    # The class it reports includes the module, so only Object's own class tells the hook is per object.
-    it "detects an extended to_json on an installed root whose class overrides class" do
-      hook = Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } }
-      claimed = Class.new(Hash) { include hook }
-      region = Class.new(Hash) { define_method(:class) { claimed } }.new
-      region["city"] = +"raw"
-      region.extend(hook)
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy).not_to equal(region)
-      expect(copy.to_json).to eq('{"city":"Lisboa"}')
-    end
-
-    # A copied custom-JSON root's keys compare by value: a serializer looking a key up by an equal copy, or
-    # filtering by plain text, still finds it.
+    # A custom-JSON root's serializer looking a key up by an equal copy, or filtering by plain text, still
+    # finds it.
     [
       ["looks keys up by an equal copy", ->(h) { h.keys.to_h { |key| [key.to_s, h.fetch(key.dup, nil)] } }],
       ["filters keys by plain text", ->(h) { h.slice(*(h.keys & ["city"])).transform_keys(&:to_s) }]
@@ -1381,47 +965,8 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # A key class that compares by wire name rejects a plain String of its own text; the copy must too.
-    def wire_compared_key(text, wire)
-      key = Class.new(String) do
-        attr_accessor :w
-
-        define_method(:to_s) { w }
-        define_method(:hash) { w.hash }
-        define_method(:eql?) { |other| other.respond_to?(:w) && other.w == w }
-      end.new(text)
-      key.w = wire
-      key
-    end
-
-    it "keeps a plain key apart from a copied key whose own comparison rejects plain Strings" do
-      region = { "internal" => +"P" }
-      region[wire_compared_key("internal", "city")] = +"S"
-      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
-      expect(region.size).to eq(2)
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy.size).to eq(2)
-      expect(copy.to_json).to eq(region.to_json)
-    end
-
-    it "filters a copied key out by plain text when the caller's key rejected plain Strings" do
-      region = { wire_compared_key("city", "city") => +"Lisboa" }
-      region.define_singleton_method(:to_json) { |*args| slice(*(keys & ["city"])).transform_keys(&:to_s).to_json(*args) }
-      expect(region.to_json).to eq("{}")
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy.to_json).to eq("{}")
-    end
-
-    it "finds a copied key by its own text when its wire name differs" do
-      region = { Class.new(String) { define_method(:to_s) { "city" } }.new("internal") => +"Lisboa" }
-      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy["internal"]).to eq("Lisboa")
-      expect(copy.to_json).to eq('{"city":"Lisboa"}')
-    end
-
-    # The copied key compares as the caller's: a comparison with a plain String that raises still
-    # raises, so a serializer recovering from it writes what it wrote for the caller's object.
+    # Custom attribute objects are published as set (as in 1.4.0, Java and JS), so each request
+    # carries what the caller's own serializer writes; round 24's three cases follow.
     it "keeps a custom-JSON root's serializer recovery when its key's comparison raises" do
       key = Class.new(String) do
         define_method(:eql?) { |other| other.instance_of?(String) ? raise(ArgumentError, "incomparable") : super(other) }
@@ -1469,30 +1014,6 @@ module ContextSwitchbackReviewSpec
       expect(send_goal_only_region(region)).to eq("city" => "Lisboa!!")
     end
 
-    # The copied key has its own copy of the key's mutable state, so a later edit to the caller's key
-    # can't change what the copy writes; a key that can't be cloned still writes its field.
-    it "gives a custom-JSON root's copied key its own state" do
-      key = Class.new(String) do
-        attr_reader :tag
-
-        define_method(:initialize) { |text, tag| super(text) && (@tag = tag) }
-      end.new("city", +"primary")
-      region = { key => +"Lisboa" }
-      region.define_singleton_method(:to_json) { |*args| transform_keys(&:tag).to_json(*args) }
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      key.tag.replace("other")
-      expect(copy.to_json).to eq('{"primary":"Lisboa"}')
-    end
-
-    it "keeps a custom-JSON root's field when its key can't be cloned" do
-      key = Class.new(String) { define_method(:initialize_clone) { |*| raise "no clone" } }.new("city")
-      region = { key => +"Lisboa" }
-      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy).not_to equal(region)
-      expect(copy.to_json).to eq('{"city":"Lisboa"}')
-    end
-
     # A goal-only close through a real Client, returning the region value it sent.
     def send_goal_only_region(region)
       puts = []
@@ -1504,40 +1025,6 @@ module ContextSwitchbackReviewSpec
       context.close
       expect(context.closed?).to be(true)
       JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
-    end
-
-    it "copies an installed root whose class undefines to_json but which has its own" do
-      region = Class.new(Hash) { undef_method :to_json }.new
-      region["city"] = +"Lisboa"
-      region.define_singleton_method(:to_json) { |*args| { "city" => self["city"] }.to_json(*args) }
-      raw_bodies = []
-      publisher = json_publisher([], raw_bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        event.attributes.find { |a| a.name.to_s == "region" }.value["city"].replace("Faro") if event.goals
-        result
-      end
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                               attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("region", region)
-      context.track("goal")
-      context.publish
-      expect(raw_bodies.last).to include('"name":"region","value":{"city":"Lisboa"}')
-      expect(region["city"]).to eq("Lisboa")
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-    end
-
-    # The hook check goes through Module's own instance_method, so a class overriding it can't change it.
-    it "detects a per-object to_json on a value whose class overrides instance_method" do
-      region = Class.new(Hash) do
-        define_singleton_method(:instance_method) { |_name| raise "no instance_method" }
-      end.new
-      region["city"] = +"raw"
-      region.extend(Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } })
-      copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy).not_to equal(region)
-      expect(copy.to_json).to eq('{"city":"Lisboa"}')
     end
 
     it "keeps an object's prepended to_json when its class also includes that module" do
@@ -1681,14 +1168,6 @@ module ContextSwitchbackReviewSpec
       expect(raw_bodies.last).to include('"number":0.123456789012345678901', '"huge":1e400')
     end
 
-    it "scans a cluster source Array or Hash through its class's own traversal" do
-      list = Class.new(Array) { define_method(:any?) { |*| raise "no any?" } }.new([+"ok"])
-      table = Class.new(Hash) { define_method(:any?) { |*| raise "no any?" } }.new
-      table["city"] = +"ok"
-      expect(context_for_copy.send(:custom_wire_value?, list)).to be(false)
-      expect(context_for_copy.send(:custom_wire_value?, table)).to be(false)
-    end
-
     ["1e400000", "1e-40000000"].each do |text|
       it "keeps an extreme exponent's text (#{text})" do
         value = Object.new
@@ -1728,57 +1207,6 @@ module ContextSwitchbackReviewSpec
       expect(received).to eq([signup])
       expect(received[0]).to be_a(Time)
       expect(history).to eq([[signup]])
-    end
-
-    it "writes a checked cluster attribute's custom-JSON name as rendered when it was checked" do
-      name_class = Class.new(String) do
-        attr_accessor :wire
-
-        define_method(:to_json) { |*args| wire.to_json(*args) }
-      end
-      name = name_class.new("city")
-      name.wire = +"city"
-      bodies = []
-      publisher = json_publisher(bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        name.wire.replace("town") if event.goals
-        result
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute(name, +"Lisboa")
-      context.treatment("exp_sb")
-      context.set_attribute("city", +"Faro")
-      context.track("goal")
-      context.publish
-      exposure_body = bodies.find { |body| body["exposures"] }
-      expect(exposure_body["attributes"].map { |a| a["name"] }).to eq(["city"])
-    end
-
-    # An uncopyable key is never shared; one with no String text, or whose to_s raises, is left out.
-    [
-      ["dup returns the key itself", proc { define_method(:dup) { self } }, true],
-      ["to_s returns itself", proc { define_method(:to_s) { self } }, true],
-      ["to_s returns a Symbol", proc { define_method(:to_s) { :unrelated } }, false],
-      ["to_s returns a non-String with to_str",
-       proc { define_method(:to_s) { Object.new.tap { |o| o.define_singleton_method(:to_str) { "unrelated" } } } },
-       false],
-      ["frozen? raises", proc { define_method(:frozen?) { raise "no frozen?" } }, true],
-      ["is_a? is false", proc { define_method(:is_a?) { |_klass| false } }, true],
-      ["to_s raises", proc { define_method(:to_s) { raise "no to_s" } }, false]
-    ].each do |label, extra, kept|
-      it "never shares an uncopyable key whose #{label}" do
-        bad_key = Class.new(String) do
-          define_method(:dup) { raise "no dup" }
-          class_eval(&extra)
-        end.new("unrelated")
-        copy = context_for_copy.send(:copy_attribute_value, { "city" => +"Lisboa", bad_key => +"Porto" })
-        copied_key = copy.keys.find { |k| k.to_s == "unrelated" || k.equal?(bad_key) }
-        expect(copied_key.equal?(bad_key)).to be(false)
-        expect(copy.key?("unrelated")).to be(kept)
-        expect(copy["city"]).to eq("Lisboa")
-      end
     end
 
     it "keeps later switchback exposures' serving unit independent of earlier publisher edits" do
@@ -1894,54 +1322,6 @@ module ContextSwitchbackReviewSpec
       expect(masks).to eq(2)
     end
 
-    # The key copy keeps a Hash's default value and default proc.
-    it "keeps a Hash's default and default proc when copying its keys" do
-      key = Class.new(String).new("city")
-      with_default = Hash.new(:missing)
-      with_default[key] = +"Lisboa"
-      with_proc = Hash.new { |_h, k| "default #{k}" }
-      with_proc[Class.new(String).new("city")] = +"Lisboa"
-      helper = Context.allocate
-      expect(helper.send(:copy_attribute_value, with_default)[:other]).to eq(:missing)
-      expect(helper.send(:copy_attribute_value, with_proc)[:other]).to eq("default other")
-    end
-
-    # A subclass overriding the Hash methods the key copy uses still gets its own keys, with its default:
-    # the copy calls Hash's own each_key, each_pair, replace, clear and store, and never default or
-    # default_proc.
-    {
-      "each_key" => -> { Class.new(Hash) { define_method(:each_key) { |&_block| [].each } } },
-      "each_pair" => -> { Class.new(Hash) { define_method(:each_pair) { |&_block| self } } },
-      "default" => -> { Class.new(Hash) { define_method(:default) { |key| super(key) } } },
-      "default_proc" => -> { Class.new(Hash) { define_method(:default_proc) { raise "no default_proc" } } },
-      "replace" => -> { Class.new(Hash) { define_method(:replace) { |_other| raise "no replace" } } }
-    }.each do |method, build|
-      it "gives a Hash subclass overriding #{method} its own keys in the copy" do
-        key = Class.new(String).new("city")
-        region = build.call.new(:missing)
-        Hash.instance_method(:store).bind_call(region, key, +"Lisboa")
-        copy = Context.allocate.send(:copy_attribute_value, region)
-        copied_key = Hash.instance_method(:keys).bind_call(copy).first
-        expect(copied_key).to eq("city")
-        expect(copied_key).not_to equal(key)
-        expect(Hash.instance_method(:default).bind_call(copy)).to eq(:missing)
-      end
-    end
-
-    # Identity keys of equal text stay distinct entries in the copy, and none is shared.
-    it "copies identity-compared Hash keys of equal text without merging or sharing them" do
-      first = +"city"
-      second = +"city"
-      region = {}.compare_by_identity
-      region[first] = +"Lisboa"
-      region[second] = +"Faro"
-      copy = Context.allocate.send(:copy_attribute_value, region)
-      expect(copy.compare_by_identity?).to be(true)
-      expect(copy.size).to eq(2)
-      expect(copy.values.sort).to eq(%w[Faro Lisboa])
-      expect(copy.keys.none? { |k| k.equal?(first) || k.equal?(second) }).to be(true)
-    end
-
     # Each exposure's name is the SDK's own: request 1's publisher renaming it changes neither request 2
     # nor the caller's String.
     it "keeps exposure names independent across planned requests" do
@@ -1962,36 +1342,6 @@ module ContextSwitchbackReviewSpec
       context.publish
       expect(names.flatten.sort).to eq(%w[exp_sb exp_two])
       expect(first).to eq("exp_sb")
-    end
-
-    # A Hash keyed by a mutable String subclass: an earlier request's publisher renaming the key
-    # can't change the checked cluster of a later exposure request.
-    it "keeps nested cluster keys independent across planned requests" do
-      key_class = Class.new(String)
-      bodies = []
-      publisher = json_publisher(bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        if event.goals
-          event.attributes.each do |a|
-            next unless a.value.is_a?(Hash)
-
-            a.value.each_key { |k| k.replace("other") if k.is_a?(key_class) }
-          end
-        end
-        result
-      end
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                               attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("region", { key_class.new("city") => +"Lisboa" })
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      context.set_attribute("region", { "city" => +"Faro" })
-      context.track("goal")
-      context.publish
-      exposure_body = bodies.find { |b| b["exposures"] }
-      regions = exposure_body["attributes"].select { |a| a["name"] == "region" }.map { |a| a["value"] }
-      expect(regions.first).to eq("city" => "Lisboa")
     end
 
     it "rechecks the wire name of the superseded row before reusing it for another experiment" do
@@ -2412,65 +1762,6 @@ module ContextSwitchbackReviewSpec
       expect(other.pending_count).to eq(1)
     end
 
-    # A separate request carries copies of the served cluster values: a publisher that changes one
-    # in place and rejects the request can't change the cluster the retry is credited to.
-    it "keeps the served cluster when a publisher mutates a rejected separate request" do
-      attempts = 0
-      bodies = []
-      publisher = Object.new
-      publisher.define_singleton_method(:publish) do |_context, event|
-        attempts += 1
-        if event.exposures&.any?
-          bodies << event.attributes.select { |a| a.name.to_s == "city" }.map { |a| a.value.dup }
-          if attempts <= 2
-            event.attributes.each { |a| a.value.replace("Faro") if a.value.is_a?(String) && a.value == "Lisboa" }
-            next OpenStruct.new(success?: false, status: 503)
-          end
-        end
-        OpenStruct.new(success?: true)
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      context.treatment("exp_sb")
-      context.set_attribute("city", "Faro")
-      context.track("goal")
-      context.publish
-      # The rejected exposure stays queued for the retry, and the retry sends it with Lisboa.
-      expect(bodies).to eq([["Lisboa"]])
-      expect(context.pending_count).to eq(1)
-      context.publish
-      expect(bodies).to eq([["Lisboa"], ["Lisboa"]])
-      expect(context.pending_count).to eq(0)
-      expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq("Lisboa")
-    end
-
-    # The batch snapshot copies attribute names too: renaming a set name in place after the check
-    # can't change the request.
-    it "publishes the attribute names the batch check saw" do
-      captured = []
-      publisher = Object.new
-      publisher.define_singleton_method(:publish) do |_context, event|
-        captured.concat(event.attributes&.map { |a| a.name.to_s.dup } || [])
-        OpenStruct.new(success?: true)
-      end
-      name = +"city"
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute(name, "Lisboa")
-      context.treatment("exp_sb")
-      checked = false
-      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
-        result = original.call(*args)
-        name.replace("region") unless checked
-        checked = true
-        result
-      end
-      context.publish
-      expect(captured).to include("city")
-      expect(captured).not_to include("region")
-    end
-
     # Two threads reading one context's clock at once each keep their own guard: a clock that
     # re-enters on either thread gets control, never a second clock read.
     it "keeps each thread's clock guard when two threads read at once" do
@@ -2575,16 +1866,11 @@ module ContextSwitchbackReviewSpec
       expect(sent).to eq([[["goal"], ["exp_sb"]]])
     end
 
-    # A cluster value the SDK could not copy (its dup raises) and the caller then changed in place:
-    # the exposure is never sent with the changed cluster. It goes with the served one, or not at
-    # all, and the failure is logged.
+    # A cluster value the caller changed in place after the read (unsupported): the exposure is never
+    # sent with the changed cluster. It goes with the served one, or not at all, and the failure is
+    # logged.
     it "never sends an exposure with a cluster the planner rejected" do
-      undupable = Class.new(Hash) do
-        def dup
-          raise "no dup"
-        end
-      end
-      geo = undupable.new
+      geo = {}
       geo.store("city", +"Lisboa")
       bodies = []
       errors = []
@@ -2614,8 +1900,7 @@ module ContextSwitchbackReviewSpec
     end
 
     it "propagates a caller Timeout from a dropped exposure's notification and sends nothing after it" do
-      undupable = Class.new(Hash) { define_method(:dup) { raise "no dup" } }
-      geo = undupable.new
+      geo = {}
       geo.store("city", +"Lisboa")
       sent = []
       logger = Object.new
@@ -2678,21 +1963,6 @@ module ContextSwitchbackReviewSpec
       publisher
     end
 
-    # The read's snapshot copies a cluster source named in UTF-16 too.
-    it "keeps a UTF-16-named cluster value served when the caller changes it in place" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: bodies_publisher(bodies))
-      clock.now = ANCHOR + 10
-      city = +"Lisboa"
-      context.set_attribute("city".encode("UTF-16LE"), city)
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      city.replace("Faro")
-      context.publish
-      exposure_body = bodies.find { |names, _, _| names&.include?("exp_sb") }
-      expect(exposure_body).not_to be_nil
-      expect(exposure_body[2].select { |n, _, _| n == "city" }.map { |_, v, _| v }).to eq(["Lisboa"])
-    end
-
     # The rewind fallback drops a later UTF-16-named value of the cluster source.
     it "drops a later UTF-16-named cluster value the read skipped from the fallback body" do
       bodies = []
@@ -2713,12 +1983,7 @@ module ContextSwitchbackReviewSpec
 
     # A rejected lone request still dequeues the exposure the planner dropped, so it is logged once.
     it "dequeues a dropped exposure when the lone remaining request is rejected" do
-      undupable = Class.new(Hash) do
-        def dup
-          raise "no dup"
-        end
-      end
-      geo = undupable.new
+      geo = {}
       geo.store("city", +"Lisboa")
       bodies = []
       errors = []
@@ -2835,12 +2100,7 @@ module ContextSwitchbackReviewSpec
     # An interrupt in the drop logger can't leave the dropped exposure queued (logged again, and
     # holding back the goal) for the next publish.
     it "dequeues a dropped exposure before logging the drop" do
-      undupable = Class.new(Hash) do
-        def dup
-          raise "no dup"
-        end
-      end
-      geo = undupable.new
+      geo = {}
       geo.store("city", +"Lisboa")
       sent = []
       publisher = Object.new
@@ -2877,12 +2137,7 @@ module ContextSwitchbackReviewSpec
     # close drops a rejected switchback request by identity, so an exposure queued during that
     # request is still sent before the context seals.
     it "keeps an exposure queued during close's rejected request" do
-      undupable = Class.new(Hash) do
-        def dup
-          raise "no dup"
-        end
-      end
-      geo = undupable.new
+      geo = {}
       geo.store("city", +"Lisboa")
       context = nil
       sent = []
@@ -2907,26 +2162,6 @@ module ContextSwitchbackReviewSpec
       context.close
       expect(sent.flat_map { |exposures, _| exposures || [] }).to include("exp_unit")
       expect(context.closed?).to be(true)
-    end
-
-    # The snapshot decides which attributes are cluster sources by the name it publishes, so a name
-    # renamed in place during the snapshot can't leave a published cluster value uncopied.
-    it "classifies snapshot attributes by the copied name" do
-      context = create_context([switchback], attributes: {})
-      clock.now = ANCHOR + 10
-      name = +"region"
-      context.set_attribute(name, +"Lisboa")
-      calls = 0
-      allow(context).to receive(:copy_attribute_name).and_wrap_original do |original, n|
-        copied = original.call(n)
-        calls += 1
-        name.replace("city") if n.equal?(name)
-        copied
-      end
-      snapshot = context.send(:attributes_copying, Set["region"], clock.now)
-      expect(calls).to eq(1)
-      expect(snapshot[0].name).to eq("region")
-      expect(snapshot[0].value).not_to equal(context.send(:attributes)[0].value)
     end
 
     # An interrupt between the guard's registration and its cleanup scope can't leave the fiber
@@ -2981,12 +2216,7 @@ module ContextSwitchbackReviewSpec
     # An exposure the drop logger queues, when the batch held nothing but the dropped exposure,
     # stays queued.
     it "keeps an exposure queued by the drop logger when nothing else is sent" do
-      undupable = Class.new(Hash) do
-        def dup
-          raise "no dup"
-        end
-      end
-      geo = undupable.new
+      geo = {}
       geo.store("city", +"Lisboa")
       context = nil
       sent = []
@@ -3129,12 +2359,7 @@ module ContextSwitchbackReviewSpec
     # With two exposures dropped, an interrupt in the first drop's callback leaves the second queued,
     # so the next publish still reports it (each drop is logged exactly once).
     it "reports every dropped exposure once when a drop callback is interrupted" do
-      undupable = Class.new(Hash) do
-        def dup
-          raise "no dup"
-        end
-      end
-      geos = [undupable.new, undupable.new]
+      geos = [{}, {}]
       geos.each { |geo| geo.store("city", +"Lisboa") }
       stop = Class.new(Exception) # rubocop:disable Lint/InheritException
       drops = []
@@ -3193,32 +2418,6 @@ module ContextSwitchbackReviewSpec
         expect(sent.flat_map { |exposures, _| exposures || [] }).to eq(["exp_sb"])
         expect(context.pending_count).to eq(0)
       end
-    end
-
-    # The request carries the cluster value its check saw, even if the caller changes the set
-    # String in place before dispatch.
-    it "publishes the cluster value the batch check saw" do
-      captured = []
-      publisher = Object.new
-      city = +"Lisboa"
-      publisher.define_singleton_method(:publish) do |_context, event|
-        captured << event.attributes&.map { |a| [a.name, a.value.dup] }
-        OpenStruct.new(success?: true)
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", city)
-      context.treatment("exp_sb")
-      checked = false
-      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
-        result = original.call(*args)
-        city.replace("Faro") unless checked
-        checked = true
-        result
-      end
-      context.publish
-      expect(captured.flatten(1)).to include(["city", "Lisboa"])
-      expect(captured.flatten(1)).not_to include(["city", "Faro"])
     end
 
     # A publisher that clears a delivered request's goals must not make them queue again.
@@ -3473,8 +2672,8 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(1)
     end
 
-    # A new period copies only the cluster values it can select: the allocations of a long-running
-    # context that writes its cluster each period grow linearly, not with the square of the periods.
+    # The allocations of a long-running context that writes its cluster each period grow linearly, not
+    # with the square of the periods.
     it "does not re-copy the cluster history on each new period" do
       context = create_context([switchback], attributes: {})
       measure = lambda do |periods|
@@ -3546,31 +2745,7 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    # A value set after the batch's first exposure, which a later exposure selects, is copied with
-    # the batch: a caller changing it in place after the check can't change the cluster it publishes.
-    it "copies a later exposure's cluster value in the batch body" do
-      sent = []
-      context = create_context([switchback], attributes: {}, publisher: recording_attributes_publisher(sent))
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      context.treatment("exp_sb")
-      clock.now = ANCHOR + HOUR + 10
-      faro = +"Faro"
-      context.set_attribute("city", faro)
-      context.treatment("exp_sb")
-      checked = false
-      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
-        result = original.call(*args)
-        faro.replace("Porto") unless checked
-        checked = true
-        result
-      end
-      context.publish
-      expect(sent.flat_map(&:last)).to eq(%w[Lisboa Faro])
-    end
-
-    # A superseded attribute whose name is renamed in place is published under its new name: the
-    # copy kept for it is dropped once the name changes.
+    # A superseded attribute whose name is renamed in place is published under its new name.
     it "publishes a superseded attribute under the name it was renamed to" do
       names = []
       publisher = Object.new
@@ -3587,24 +2762,6 @@ module ContextSwitchbackReviewSpec
       name.replace("town")
       context.publish
       expect(names).to eq([%w[town city]])
-    end
-
-    # A value kept uncopied once a later write superseded it is copied again for a slot whose read a
-    # rewound clock puts before that write: the caller changing it in place can't change that slot.
-    it "copies a superseded value again for a read before the write that superseded it" do
-      context = create_context([switchback], attributes: {})
-      clock.now = ANCHOR + 10
-      lisboa = +"Lisboa"
-      context.set_attribute("city", lisboa)
-      clock.now = ANCHOR + HOUR + 10
-      context.set_attribute("city", +"Faro")
-      context.peek_treatment("exp_sb")
-      clock.now = ANCHOR + 20
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      lisboa.replace("Porto")
-      expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq("Lisboa")
-      snapshot = context.send(:switchback_resolution_for_test, "exp_sb").serving_attributes
-      expect(snapshot.find { |a| a.set_at == ANCHOR + 10 }.value).to eq("Lisboa")
     end
 
     # The cluster each exposure of a batch is credited with, as the Collector picks it: the latest city
@@ -3641,131 +2798,6 @@ module ContextSwitchbackReviewSpec
         OpenStruct.new(success?: true)
       end
       publisher
-    end
-
-    # Changes a value in place once the batch's clusters were checked: a value the batch selects for
-    # an exposure was copied, so the request still carries the checked one.
-    def publish_changing_after_check(context, value, text)
-      checked = false
-      allow(context).to receive(:separate_switchback_exposures).and_wrap_original do |original, *args|
-        result = original.call(*args)
-        value.replace(text) unless checked
-        checked = true
-        result
-      end
-      context.publish
-    end
-
-    it "keeps a checked split exposure independent of an earlier goal callback's custom JSON state" do
-      wire_string = Class.new(String) do
-        attr_accessor :wire
-
-        def to_json(*args)
-          wire.to_json(*args)
-        end
-      end
-      bodies = []
-      city = wire_string.new("Lisboa")
-      city.wire = +"Lisboa"
-      publisher = json_publisher(bodies)
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        event.attributes.find { |a| a.name == "other" }.value.wire.replace("Porto") if event.goals
-        result
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", city)
-      context.set_attribute("other", city)
-      context.treatment("exp_sb")
-      context.set_attribute("city", "Faro")
-      context.track("goal")
-      context.publish
-      expect(bodies.length).to eq(2)
-      expect(bodies.first["goals"].length).to eq(1)
-      expect(credited_clusters(bodies)).to eq(["Lisboa"])
-    end
-
-    it "copies the earlier exposure's cluster value in a batch of two periods" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      lisboa = +"Lisboa"
-      context.set_attribute("city", lisboa)
-      context.treatment("exp_sb")
-      clock.now = ANCHOR + HOUR + 10
-      context.set_attribute("city", +"Faro")
-      context.treatment("exp_sb")
-      publish_changing_after_check(context, lisboa, "Porto")
-      expect(credited_clusters(bodies)).to eq(%w[Lisboa Faro])
-    end
-
-    it "copies the later of two same-millisecond cluster values" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      faro = +"Faro"
-      context.set_attribute("city", faro)
-      context.treatment("exp_sb")
-      publish_changing_after_check(context, faro, "Porto")
-      expect(credited_clusters(bodies)).to eq(["Faro"])
-    end
-
-    it "copies a later exposure's value written after an earlier one superseded a value" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      clock.now += 1
-      context.set_attribute("city", +"Faro")
-      context.treatment("exp_sb")
-      clock.now = ANCHOR + HOUR + 10
-      braga = +"Braga"
-      context.set_attribute("city", braga)
-      context.treatment("exp_sb")
-      publish_changing_after_check(context, braga, "Porto")
-      expect(credited_clusters(bodies)).to eq(%w[Faro Braga])
-    end
-
-    # A value written after the batch's earliest exposure is copied even when an older value of the
-    # same source is superseded: changing it in place after the check reaches no request.
-    it "copies a value written after the earliest exposure in every request of a split batch" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      context.treatment("exp_sb")
-      context.set_attribute("city", +"Faro")
-      clock.now = ANCHOR + HOUR + 10
-      braga = +"Braga"
-      context.set_attribute("city", braga)
-      clock.now += 1
-      context.treatment("exp_sb")
-      publish_changing_after_check(context, braga, "Porto")
-      expect(bodies.length).to eq(2)
-      expect(bodies.to_json).not_to include("Porto")
-    end
-
-    # A kept (superseded) value is reused only while the write that superseded it keeps its name: once
-    # that name is renamed in place, the older value is selected again, and copied.
-    it "copies a superseded value again once the write that superseded it is renamed" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      lisboa = +"Lisboa"
-      context.set_attribute("city", lisboa)
-      clock.now += 1
-      faro_name = +"city"
-      context.set_attribute(faro_name, +"Faro")
-      clock.now = ANCHOR + HOUR + 10
-      context.peek_treatment("exp_sb")
-      faro_name.replace("town")
-      clock.now = ANCHOR + 2 * HOUR + 10
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 2, SEED_HI, SEED_LO, 2))
-      lisboa.replace("Porto")
-      context.publish
-      expect(credited_clusters(bodies)).to eq(["Lisboa"])
     end
 
     # A switchback rejection is classified once, by the publish that received it: a response that
@@ -3854,7 +2886,7 @@ module ContextSwitchbackReviewSpec
       expect(context.pending_count).to eq(0)
     end
 
-    # The snapshots a long-running context takes are not retained beyond its periods' slots.
+    # The rows a long-running context's reads see are not retained beyond its periods' slots.
     it "retains no per-period snapshot state" do
       # A publisher that keeps no event, so only the context can retain attributes.
       publisher = Object.new
@@ -3879,9 +2911,8 @@ module ContextSwitchbackReviewSpec
         clock.now += HOUR
       end
       GC.start
-      # Each period adds its one write and the kept attribute for the value it supersedes; no
-      # snapshot copy is retained beyond that.
-      expect(count.call - before).to be <= 2 * 200 + 20
+      # Each period adds its one write; no per-read row is retained beyond that.
+      expect(count.call - before).to be <= 200 + 20
     end
 
     # A cluster attribute name padded with any character Java's String.trim removes (U+0000 to U+0020)
@@ -4192,137 +3223,6 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    %i[set_at name value].each do |field|
-      it "isolates a retained publisher attribute's #{field} from future periods" do
-        bodies = []
-        retained = nil
-        publisher = json_publisher(bodies)
-        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-          result = original.call(c, event)
-          retained ||= event.attributes.first
-          result
-        end
-        context = create_context([switchback], attributes: {}, publisher: publisher)
-        clock.now = ANCHOR + 10
-        context.set_attribute("city", +"Lisboa")
-        clock.now += 1
-        context.set_attribute("city", +"Faro")
-        context.treatment("exp_sb")
-        context.publish
-        case field
-        when :set_at then retained.set_at += 2 * HOUR
-        when :name then retained.name = "town"
-        when :value then retained.value = "Porto"
-        end
-        clock.now = ANCHOR + 3 * HOUR + 10
-        expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
-        context.publish
-        expect(bodies.last["attributes"]).to eq(bodies.first["attributes"])
-        expect(credited_clusters(bodies)).to eq(%w[Faro Faro])
-      end
-    end
-
-    # The same when the publish itself first keeps the superseded record: two writes in the
-    # exposure's millisecond after its read supersede the served value only in the batch.
-    it "isolates a batch row whose superseded record the publish created" do
-      bodies = []
-      publisher = json_publisher(bodies)
-      edited = false
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        if !edited && event.goals
-          edited = true
-          event.attributes.first.set_at += 2 * HOUR
-        end
-        result
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      context.treatment("exp_sb")
-      context.set_attribute("city", +"Faro")
-      context.set_attribute("city", +"Braga")
-      context.track("goal")
-      context.publish
-      expect(edited).to be(true)
-      clock.now = ANCHOR + 4 * HOUR + 10
-      expect(context.treatment("exp_sb")).to eq(draw("Braga", 4, SEED_HI, SEED_LO, 2))
-    end
-
-    # A publisher editing a delivered request's values in place, a current cluster value or a
-    # superseded one, changes neither a later assignment nor a later request's attribution.
-    it "isolates values a publisher edits in place from later periods" do
-      bodies = []
-      publisher = json_publisher(bodies)
-      edited = false
-      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
-        result = original.call(c, event)
-        unless edited
-          edited = true
-          event.attributes.each { |a| a.value["city"].replace("Porto") if a.value.is_a?(Hash) }
-        end
-        result
-      end
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })],
-                               attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("geo", { "city" => +"Lisboa" })
-      clock.now += 1
-      context.set_attribute("geo", { "city" => +"Faro" })
-      context.treatment("exp_sb")
-      context.publish
-      clock.now = ANCHOR + 3 * HOUR + 10
-      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
-      context.publish
-      credited = bodies.map do |body|
-        exposed_at = body["exposures"].first["exposedAt"]
-        body["attributes"].select { |a| a["setAt"] <= exposed_at }.max_by { |a| a["setAt"] }["value"]["city"]
-      end
-      expect(credited).to eq(%w[Faro Faro])
-    end
-
-    it "copies a historical fallback before checking an exposure earlier than the slot read" do
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      city = +"Lisboa"
-      context.set_attribute("city", city)
-      clock.now = ANCHOR + 30
-      context.set_attribute("city", +"Faro")
-      context.peek_treatment("exp_sb")
-      clock.now = ANCHOR + 20
-      expect(context.treatment("exp_sb")).to eq(draw("Faro", 0, SEED_HI, SEED_LO, 2))
-      context.set_attribute("city", +"Porto")
-      city.replace("Faro")
-      publish_changing_after_check(context, city, "Porto")
-      expect(credited_clusters(bodies)).to eq(["Faro"])
-    end
-
-    it "rechecks the wire name of a superseder whose Ruby text is unchanged" do
-      wire_name = Class.new(String) do
-        attr_accessor :published_name
-
-        def to_json(*args)
-          (published_name || "city").to_json(*args)
-        end
-      end
-      bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
-      clock.now = ANCHOR + 10
-      city = +"Lisboa"
-      context.set_attribute("city", city)
-      clock.now += 1
-      name = wire_name.new("city")
-      context.set_attribute(name, +"Faro")
-      context.peek_treatment("exp_sb")
-      name.published_name = "town"
-      clock.now += HOUR
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 1, SEED_HI, SEED_LO, 2))
-      city.replace("Porto")
-      context.publish
-      expect(credited_clusters(bodies)).to eq(["Lisboa"])
-    end
-
     # The depth [root].to_json would give the value at each path; the request nests it deeper.
     { "city" => 1, "geo/city" => 2, "geo/0/city" => 3 }.each do |path, shallow_depth|
       it "uses the request JSON depth for a String subclass at #{path}" do
@@ -4362,23 +3262,8 @@ module ContextSwitchbackReviewSpec
       expect(credited_clusters(bodies)).to eq(["Lisboa"])
     end
 
-    # Declared with the other ivars: added lazily by a context's first switchback publish, it would
-    # change the context's object shape and slow its later reads.
-    it "declares the superseded-attributes cache when the context is created" do
-      context = create_context([switchback])
-      expect(context.instance_variables).to include(:@superseded_attributes)
-    end
-
     # A publisher that keeps or edits the attribute rows of any request it is given can't change a
     # later switchback period: Lisboa (variant 1) at +10, Faro (variant 0) at +11.
-    def edited_rows_context(publisher)
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Lisboa")
-      clock.now = ANCHOR + 11
-      context.set_attribute("city", +"Faro")
-      context
-    end
 
     def row_editing_publisher(&edit)
       publisher = Object.new
@@ -4389,93 +3274,7 @@ module ContextSwitchbackReviewSpec
       publisher
     end
 
-    it "keeps a later period's cluster when a goal-only publish's rows are edited" do
-      context = edited_rows_context(row_editing_publisher { |rows| rows.first.set_at += 2 * HOUR })
-      context.track("goal")
-      context.publish
-      clock.now = ANCHOR + 3 * HOUR
-      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
-    end
-
-    it "keeps a later period's cluster when a goal-only publish after a switchback publish is edited" do
-      context = edited_rows_context(row_editing_publisher { |rows| rows.last.set_at += 5 * HOUR if rows.length == 2 })
-      context.treatment("exp_sb")
-      context.publish
-      context.track("goal")
-      context.publish
-      clock.now = ANCHOR + 3 * HOUR
-      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
-    end
-
-    it "keeps a later period's cluster when a non-cluster row of a switchback batch is renamed" do
-      renamed = false
-      publisher = row_editing_publisher do |rows|
-        row = rows.find { |a| a.name.to_s == "region" }
-        next if row.nil? || renamed
-
-        renamed = true
-        row.name = "city"
-        row.set_at = ANCHOR + 12
-      end
-      context = create_context([switchback], attributes: {}, publisher: publisher)
-      clock.now = ANCHOR + 10
-      context.set_attribute("city", +"Faro")
-      context.set_attribute("region", +"Lisboa")
-      context.treatment("exp_sb")
-      context.publish
-      expect(renamed).to be(true)
-      clock.now = ANCHOR + 3 * HOUR
-      expect(context.treatment("exp_sb")).to eq(draw("Faro", 3, SEED_HI, SEED_LO, 2))
-    end
-
-    [false, true].each do |split|
-      it "isolates in-place edits to request names and nested values (split: #{split})" do
-        requests = 0
-        publisher = row_editing_publisher do |rows|
-          requests += 1
-          rows.each do |row|
-            row.name.replace("town") if row.name == "geo" && !row.name.frozen?
-            row.value.fetch("city").replace("Lisboa") if row.value.is_a?(Hash)
-            row.value.replace("changed") if row.name == "tier"
-          end
-        end
-        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "geo/city" })],
-                                 attributes: {}, publisher: publisher)
-        context.set_attribute(+"geo", { "city" => +"Faro" })
-        context.set_attribute("tier", +"gold")
-        if split
-          context.treatment("exp_sb")
-          context.set_attribute("geo", { "city" => +"Porto" })
-        end
-        context.track("goal")
-        context.publish
-        expect(requests).to eq(split ? 2 : 1)
-        expect(context.get_attribute("tier")).to eq("gold")
-        expect(context.get_attribute("geo")).to eq("city" => (split ? "Porto" : "Faro"))
-        clock.now = ANCHOR + 3 * HOUR
-        context.treatment("exp_sb")
-        expect(context.send(:switchback_resolution_for_test, "exp_sb").serving.cluster_key).to eq(split ? "Porto" : "Faro")
-      end
-    end
-
-    it "isolates in-place edits to array elements across publishes" do
-      received = []
-      publisher = row_editing_publisher do |rows|
-        tags = rows.find { |row| row.name == "tags" }.value
-        received << tags.map(&:dup)
-        tags.first.replace("changed")
-      end
-      context = create_context([switchback], publisher: publisher)
-      context.set_attribute("tags", [+"original"])
-      %w[first second].each do |goal|
-        context.track(goal)
-        context.publish
-        expect(context.get_attribute("tags")).to eq(["original"])
-      end
-      expect(received).to eq([["original"], ["original"]])
-    end
-
-    # Without switchbacks, a publish passes the context's rows as 1.4.0 did.
+    # A publish passes the context's own rows, as 1.4.0 did.
     it "passes the context's own rows when no switchback is served" do
       seen = nil
       publisher = row_editing_publisher { |rows| seen = rows }

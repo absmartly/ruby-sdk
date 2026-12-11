@@ -1381,26 +1381,6 @@ module ContextSwitchbackSpec
       expect(context.instance_variable_get(:@switchbacks)).to be_nil
     end
 
-    # A period copies a cluster source only to the depth a path can read; deeper parts are kept.
-    it "copies cluster source values only to the depth a path reads" do
-      max = Absmartly::Switchback::AttributePath::MAX_DEPTH
-      leaf = { "leaf" => "x" }
-      root = leaf
-      (max + 1).times { root = { "n" => root } }
-      originals = [root]
-      originals << originals.last["n"] while originals.last.key?("n")
-      context = create_context([switchback])
-      copy = context.send(:copy_attribute_value, root)
-      copies = [copy]
-      copies << copies.last["n"] while copies.last.key?("n")
-      expect(copies.length).to eq(originals.length)
-      # Depths 0..MAX_DEPTH are copies; the value at MAX_DEPTH + 1 is the caller's own.
-      (0..max).each { |depth| expect(copies[depth]).not_to equal(originals[depth]), depth.to_s }
-      expect(copies[max + 1]).to equal(originals[max + 1])
-      list = [[["x"]]]
-      expect(context.send(:copy_attribute_value, list)[0][0]).not_to equal(list[0][0])
-    end
-
     # As in 1.4.0, reads raise once the context is closed, an exposed experiment included.
     it "raises on treatment after close, for an exposed switchback and unit experiment too" do
       context = create_context([switchback, unit_twin(switchback(2, "exp_unit"))])

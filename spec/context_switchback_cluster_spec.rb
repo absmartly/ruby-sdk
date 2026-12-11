@@ -744,45 +744,6 @@ module ContextSwitchbackClusterSpec
       expect(collector_cluster(body, body.exposures.first, "city")).to eq("Lisboa")
     end
 
-    # A caller that changes its own String in place after the read does not change the cluster the
-    # slot served or the attribute published with its exposure.
-    it "keeps the served cluster when the caller mutates the String it set" do
-      context = create_context(attribute_switchback("city"))
-      clock.now = ANCHOR + 10
-      city = +"Lisboa"
-      context.set_attribute("city", city)
-      expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
-      city.replace("Faro")
-      expect(expected("Faro", 0)).not_to eq(expected("Lisboa", 0))
-
-      expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
-      context.publish
-      body = context.send(:event_handler).events.last
-      expect(collector_cluster(body, body.exposures[0], "city")).to eq("Lisboa")
-      expect(body.attributes.map(&:value)).to eq(%w[Lisboa])
-    end
-
-    # The same for a nested value: the Hash the caller set is copied, a shared child once.
-    it "keeps the served cluster when the caller mutates the Hash it set" do
-      context = create_context(attribute_switchback("geo/city"))
-      clock.now = ANCHOR + 10
-      shared = { "name" => +"x" }
-      geo = { "city" => +"Lisboa", "a" => shared, "b" => shared }
-      context.set_attribute("geo", geo)
-      expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
-      geo["city"] = "Faro"
-      shared["name"] << "y"
-      expect(expected("Lisboa", 0)).not_to eq(expected("Faro", 0))
-
-      context.publish
-      body = context.send(:event_handler).events.last
-      value = body.attributes[0].value
-      expect(value["city"]).to eq("Lisboa")
-      expect(value["a"]).to equal(value["b"])
-      expect(value["a"]).to eq({ "name" => "x" })
-      expect(body.exposures.length).to eq(1)
-    end
-
     # A set_attribute that lands after the batch's attributes were checked (another thread, same
     # millisecond, so it would win the Collector's setAt tie) stays out of the checked body.
     it "publishes the batch body its switchback exposures were checked against" do
@@ -801,39 +762,8 @@ module ContextSwitchbackClusterSpec
       expect(collector_cluster(events[0], events[0].exposures[0], "city")).to eq("Lisboa")
     end
 
-    # An Array value is copied too, and a subclass and a default proc stay as set.
-    it "keeps the served cluster when the caller mutates the Array it set" do
-      context = create_context(attribute_switchback("cities/0/name"))
-      clock.now = ANCHOR + 10
-      cities = [{ "name" => "Lisboa" }]
-      context.set_attribute("cities", cities)
-      expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
-      cities[0]["name"] = "Faro"
-
-      context.publish
-      body = context.send(:event_handler).events.last
-      expect(body.exposures.length).to eq(1)
-      expect(collector_cluster(body, body.exposures[0], "cities")).to eq([{ "name" => "Lisboa" }])
-    end
-
-    it "copies a cluster value without losing its class or default proc" do
-      subclass = Class.new(Hash)
-      geo = subclass.new { |_, key| "default-#{key}" }
-      geo["city"] = +"Lisboa"
-      context = create_context(attribute_switchback("geo/city"))
-      clock.now = ANCHOR + 10
-      context.set_attribute("geo", geo)
-      expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
-      geo["city"] = "Faro"
-
-      context.publish
-      value = context.send(:event_handler).events.last.attributes[0].value
-      expect(value).to be_a(subclass)
-      expect(value["missing"]).to eq("default-missing")
-    end
-
-    # A subclass whose []= rewrites keys (an indifferent-access Hash) is copied without going
-    # through []=, and one that dup does not copy or whose copy raises is used as set; none fails the read.
+    # Hash subclasses that rewrite keys, or whose dup or transform_values! misbehave, are read as set;
+    # none fails the read.
     it "serves a cluster from Hash subclasses that rewrite keys or cannot be copied" do
       symbolizing = Class.new(Hash) do
         def []=(key, value)
@@ -864,46 +794,12 @@ module ContextSwitchbackClusterSpec
         context.set_attribute("geo", geo)
         expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
         expect(context.pending_count).to eq(1)
-        # The caller's object is never changed by the copy.
+        # The caller's object is never changed by the read.
         expect(geo.fetch("city")).to equal(city)
       end
     end
 
-    # A slot rebuilt within its period (here by a custom assignment) keeps the period's snapshot.
-    it "keeps the period's snapshot when the slot is rebuilt within the period" do
-      context = create_context(attribute_switchback("city"))
-      clock.now = ANCHOR + 10
-      city = +"Lisboa"
-      context.set_attribute("city", city)
-      expect(context.peek_treatment("exp_sb")).to eq(expected("Lisboa", 0))
-      city.replace("Faro")
-      context.set_custom_assignment("exp_sb", 2)
-      expect(context.treatment("exp_sb")).to eq(2)
-
-      context.publish
-      body = context.send(:event_handler).events.last
-      expect(body.exposures.length).to eq(1)
-      expect(collector_cluster(body, body.exposures[0], "city")).to eq("Lisboa")
-    end
-
-    # The cluster value is copied whatever name form set it: a Symbol, or one with spaces trimmed.
-    it "copies a cluster value set under a Symbol or a padded name" do
-      [:city, " city "].each do |name|
-        context = create_context(attribute_switchback("city"))
-        clock.now = ANCHOR + 10
-        city = +"Lisboa"
-        context.set_attribute(name, city)
-        expect(context.treatment("exp_sb")).to eq(expected("Lisboa", 0))
-        city.replace("Faro")
-
-        context.publish
-        body = context.send(:event_handler).events.last
-        expect(body.exposures.length).to eq(1)
-        expect(collector_cluster(body, body.exposures[0], "city")).to eq("Lisboa")
-      end
-    end
-
-    # Nesting deeper than a cluster path reads is kept as is rather than copied without bound.
+    # Nesting deeper than a cluster path reads doesn't fail the read.
     it "serves a cluster from a value nested deeper than a path reads" do
       deep = [+"Lisboa"]
       10_000.times { deep = [deep] }
@@ -913,19 +809,6 @@ module ContextSwitchbackClusterSpec
       context.set_attribute("city", "Lisboa")
       context.set_attribute("city", deep)
       expect { context.treatment("exp_sb") }.not_to raise_error
-    end
-
-    # Only cluster-source attributes are copied; others are published as the caller set them.
-    it "does not copy attributes that are not cluster sources" do
-      context = create_context(attribute_switchback("city"))
-      clock.now = ANCHOR + 10
-      tier = +"gold"
-      context.set_attribute("tier", tier)
-      context.set_attribute("city", +"Lisboa")
-      context.treatment("exp_sb")
-      snapshot = context.send(:switchback_slots).values.find(&:switchback).serving_attributes
-      expect(snapshot[0].value).to equal(tier)
-      expect(snapshot[1].value).not_to equal(context.send(:attributes)[1].value)
     end
 
     # A set_unit that lands after the batch's units were checked stays out of the checked body.
