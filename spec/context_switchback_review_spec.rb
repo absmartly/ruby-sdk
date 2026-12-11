@@ -3281,7 +3281,7 @@ module ContextSwitchbackReviewSpec
       context = create_context([unit_experiment(2, "exp_unit")], attributes: { "tier" => "gold" }, publisher: publisher)
       context.track("goal")
       context.publish
-      expect(seen.first).to equal(context.send(:attributes).first)
+      expect(seen).to equal(context.send(:attributes))
     end
 
     # Without switchbacks too, finalize acts on its publish's one verdict of a response.
