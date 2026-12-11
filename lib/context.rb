@@ -2411,7 +2411,10 @@ class Context
     OBJECT_METHOD = Object.instance_method(:method)
     STRING_TO_S = String.instance_method(:to_s)
     MODULE_INSTANCE_METHOD = Module.instance_method(:instance_method)
-    private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S, :MODULE_INSTANCE_METHOD
+    MODULE_METHOD_DEFINED = Module.instance_method(:method_defined?)
+    MODULE_PRIVATE_METHOD_DEFINED = Module.instance_method(:private_method_defined?)
+    private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S, :MODULE_INSTANCE_METHOD,
+                     :MODULE_METHOD_DEFINED, :MODULE_PRIVATE_METHOD_DEFINED
 
     # Whether value's own to_json (its class's or a singleton one) decides what
     # it writes, rather than String's, Array's or Hash's.
@@ -2429,8 +2432,14 @@ class Context
     # singleton method, or a module extended or prepended on this object
     # (one its class also includes included), all of which dup drops.
     def singleton_wire_hook?(value)
-      class_owner = MODULE_INSTANCE_METHOD.bind_call(OBJECT_CLASS.bind_call(value), :to_json).owner
-      !own_method_owner(value, :to_json).equal?(class_owner)
+      klass = OBJECT_CLASS.bind_call(value)
+      # A class that doesn't define to_json (undefined it): any to_json the
+      # object answers is its own.
+      unless MODULE_METHOD_DEFINED.bind_call(klass, :to_json) || MODULE_PRIVATE_METHOD_DEFINED.bind_call(klass, :to_json)
+        return true
+      end
+
+      !own_method_owner(value, :to_json).equal?(MODULE_INSTANCE_METHOD.bind_call(klass, :to_json).owner)
     end
 
     def own_method_owner(object, name)
@@ -2450,11 +2459,11 @@ class Context
     # same field.
     class OwnTextKey < String
       STRING_EQL = String.instance_method(:eql?)
-      STRING_HASH = String.instance_method(:hash)
 
-      def initialize(text, wire)
+      def initialize(text, wire, plain_eql)
         super(text)
         @wire = wire
+        @plain_eql = plain_eql
         freeze
       end
 
@@ -2462,17 +2471,16 @@ class Context
         @wire
       end
 
-      # Compared by value, as the caller's keys were, but by both texts: an
-      # equal String (or a dup) finds the key, and keys whose own comparison
-      # kept them apart by wire name stay apart.
+      # Compared as the caller's key compared: against another copy by both
+      # texts, so keys kept apart by wire name stay apart; against a plain
+      # String of its own text by the verdict the caller's key gave one when
+      # copied, so a lookup or filter by text finds it exactly when it found
+      # the original.
       def eql?(other)
         return false unless STRING_EQL.bind_call(self, other)
+        return STRING_EQL.bind_call(wire, other.wire) if OBJECT_IS_A.bind_call(other, OwnTextKey)
 
-        !OBJECT_IS_A.bind_call(other, OwnTextKey) || STRING_EQL.bind_call(wire, other.wire)
-      end
-
-      def hash
-        STRING_HASH.bind_call(self)
+        @plain_eql
       end
 
       protected
@@ -2484,11 +2492,21 @@ class Context
       wire = key.to_s
       return COPY_FAILED unless OBJECT_IS_A.bind_call(wire, String)
 
-      OwnTextKey.new(String.new(key), String.new(wire).freeze)
+      OwnTextKey.new(String.new(key), String.new(wire).freeze, plain_text_eql?(key))
     rescue Timeout::Error
       raise
     rescue StandardError
       COPY_FAILED
+    end
+
+    # Whether the caller's key took a plain String of its own text as equal;
+    # one whose eql? raises is taken to, as String's does.
+    def plain_text_eql?(key)
+      key.eql?(String.new(key)) ? true : false
+    rescue Timeout::Error
+      raise
+    rescue StandardError
+      true
     end
 
     def wire_text_key(key)

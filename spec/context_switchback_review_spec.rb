@@ -1381,6 +1381,77 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    # A key class that compares by wire name rejects a plain String of its own text; the copy must too.
+    def wire_compared_key(text, wire)
+      key = Class.new(String) do
+        attr_accessor :w
+
+        define_method(:to_s) { w }
+        define_method(:hash) { w.hash }
+        define_method(:eql?) { |other| other.respond_to?(:w) && other.w == w }
+      end.new(text)
+      key.w = wire
+      key
+    end
+
+    it "keeps a plain key apart from a copied key whose own comparison rejects plain Strings" do
+      region = { "internal" => +"P" }
+      region[wire_compared_key("internal", "city")] = +"S"
+      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
+      expect(region.size).to eq(2)
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      expect(copy.size).to eq(2)
+      expect(copy.to_json).to eq(region.to_json)
+    end
+
+    it "filters a copied key out by plain text when the caller's key rejected plain Strings" do
+      region = { wire_compared_key("city", "city") => +"Lisboa" }
+      region.define_singleton_method(:to_json) { |*args| slice(*(keys & ["city"])).transform_keys(&:to_s).to_json(*args) }
+      expect(region.to_json).to eq("{}")
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      expect(copy.to_json).to eq("{}")
+    end
+
+    it "finds a copied key by its own text when its wire name differs" do
+      region = { Class.new(String) { define_method(:to_s) { "city" } }.new("internal") => +"Lisboa" }
+      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      expect(copy["internal"]).to eq("Lisboa")
+      expect(copy.to_json).to eq('{"city":"Lisboa"}')
+    end
+
+    it "copies an installed root whose class undefines to_json but which has its own" do
+      region = Class.new(Hash) { undef_method :to_json }.new
+      region["city"] = +"Lisboa"
+      region.define_singleton_method(:to_json) { |*args| { "city" => self["city"] }.to_json(*args) }
+      publisher = json_publisher([])
+      allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+        result = original.call(c, event)
+        event.attributes.find { |a| a.name.to_s == "region" }.value["city"].replace("Faro") if event.goals
+        result
+      end
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      context.track("goal")
+      context.publish
+      expect(region["city"]).to eq("Lisboa")
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+    end
+
+    # The hook check goes through Module's own instance_method, so a class overriding it can't change it.
+    it "detects a per-object to_json on a value whose class overrides instance_method" do
+      region = Class.new(Hash) do
+        define_singleton_method(:instance_method) { |_name| raise "no instance_method" }
+      end.new
+      region["city"] = +"raw"
+      region.extend(Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } })
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      expect(copy).not_to equal(region)
+      expect(copy.to_json).to eq('{"city":"Lisboa"}')
+    end
+
     it "keeps an object's prepended to_json when its class also includes that module" do
       hook = Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } }
       region = Class.new(Hash) do
