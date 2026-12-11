@@ -738,7 +738,7 @@ class Context
             # With switchbacks served, the request gets its own attribute rows,
             # so a publisher editing them can't change a later period's
             # cluster; without, the rows are passed as in 1.4.0.
-            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes, switchback_source_roots, false)
+            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes, EMPTY_ROOTS, switchback_source_roots)
             event = publish_event(now_millis, @units, attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
@@ -898,8 +898,10 @@ class Context
       # cluster-source values are copied, so the request carries the values
       # that were checked even if the caller changes them in place.
       units = @units.dup
-      roots = switchback_source_roots
-      attributes = publish_attributes(@attributes, roots)
+      checked = exposures.flat_map do |exposure|
+        switchback_exposures[exposure]&.switchback_entry&.switchback&.source_roots&.to_a || []
+      end.to_set
+      attributes = publish_attributes(@attributes, checked, switchback_source_roots)
       separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       # [request, its queued events], the events captured before the publisher
@@ -1004,6 +1006,9 @@ class Context
     end
 
     # Roots of every installed switchback source, including ones not yet exposed.
+    EMPTY_ROOTS = Set.new.freeze
+    private_constant :EMPTY_ROOTS
+
     def switchback_source_roots
       roots = Set.new
       @state.index.each_value do |entry|
@@ -1016,12 +1021,19 @@ class Context
     # with the context. Copy before checking attribution, not after dispatch.
     # Materialize custom JSON at the same nesting depth the request serializer
     # uses, before checking attribution and before any publisher callback.
-    def publish_attributes(attributes, roots = nil, render = true)
+    # checked: roots an exposure in this request is checked against, rendered
+    # as the request carries them. isolated: every installed switchback's
+    # roots, copied with their own keys so a publisher's edit can't change a
+    # later read. Any other attribute keeps its keys and custom JSON objects.
+    def publish_attributes(attributes, checked = nil, isolated = checked)
       attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
-        name = materialize_wire_field(name, :name, name) if roots && name.is_a?(String) && custom_wire_value?(name)
-        value = if roots&.include?(cluster_name(name))
-          render ? snapshot_value(attribute.value) : copy_attribute_value(attribute.value)
+        name = materialize_wire_field(name, :name, name) if isolated && name.is_a?(String) && custom_wire_value?(name)
+        root = cluster_name(name)
+        value = if checked&.include?(root)
+          snapshot_value(attribute.value)
+        elsif isolated&.include?(root)
+          copy_attribute_value(attribute.value)
         else
           copy_attribute_value(attribute.value, keys: false)
         end
@@ -1193,7 +1205,8 @@ class Context
     # exposedAt instead.
     def served_payload(assignment, exposed_at)
       units = assignment.serving_units
-      read = publish_attributes(assignment.serving_attributes, assignment.switchback_entry.switchback.source_roots)
+      read = publish_attributes(assignment.serving_attributes, assignment.switchback_entry.switchback.source_roots,
+                                switchback_source_roots)
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
@@ -1253,20 +1266,14 @@ class Context
     def publish_failed?(result, inspection = nil)
       return true if result.is_a?(Exception)
 
-      if inspection
-        inspection[0] = true if result.respond_to?(:exception)
-        exception = result.exception if result.respond_to?(:exception)
-      else
-        exception = result.exception if result.respond_to?(:exception)
-      end
+      # Marked in the expression that first calls the response's own code (its
+      # respond_to? may run respond_to_missing?), so a raise or cancellation
+      # there leaves it unclassified, its events queued. Each capability is
+      # queried once, so a response can't answer differently the second time.
+      exception = result.exception if (inspection.nil? || (inspection[0] = true)) && result.respond_to?(:exception)
       return [exception] if exception
 
-      if inspection
-        inspection[0] = true if result.respond_to?(:success?)
-        result.respond_to?(:success?) && !result.success?
-      else
-        result.respond_to?(:success?) && !result.success?
-      end
+      result.respond_to?(:success?) && !result.success?
     end
 
     def raise_publish_failure(failure)
@@ -2315,16 +2322,16 @@ class Context
     def copy_attribute_value(value, copies = {}.compare_by_identity, depth = 0, keys: true)
       return value unless value.is_a?(String) || value.is_a?(Array) || value.is_a?(Hash)
       return value if value.frozen? && value.is_a?(String)
-      # Non-cluster values retain custom JSON objects for configured serializers.
-      return value if !keys && custom_wire_value?(value)
+      # Outside installed roots, an object whose own to_json decides what it
+      # writes is passed as set, so a configured serializer gets its methods
+      # and state; its siblings are still copied.
+      return value if !keys && own_wire_hook?(value)
       return copies[value] if copies.key?(value)
       return value if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH
 
-      copy = if keys && value.is_a?(Hash) && custom_wire_value?(value)
-        value.clone(freeze: false)
-      else
-        value.dup
-      end
+      # dup drops singleton methods; a value with its own singleton to_json is
+      # cloned instead, so the copy writes what the caller's object writes.
+      copy = singleton_wire_hook?(value) ? value.clone(freeze: false) : value.dup
       return value if copy.equal?(value) || copy.frozen?
 
       copies[value] = copy
@@ -2332,11 +2339,12 @@ class Context
         copy.map! { |item| copy_attribute_value(item, copies, depth + 1, keys: keys) }
       elsif copy.is_a?(Hash)
         copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1, keys: keys) }
-        # dup shares mutable keys a Hash doesn't copy itself (those of a
-        # String subclass, or of an identity-compared Hash). A cluster
-        # source's are replaced; any other attribute keeps the caller's, so
-        # its serializer finds them as set.
-        copy_hash_keys(copy) if keys
+        # clone shares mutable keys a Hash doesn't copy itself (those of a
+        # String subclass, or of an identity-compared Hash). An installed
+        # root's are replaced, unless its own to_json decides what it writes
+        # (it may read them by object); any other attribute keeps the
+        # caller's, so its serializer finds them as set.
+        copy_hash_keys(copy) if keys && !own_wire_hook?(value)
       end
       copy
     rescue Timeout::Error
@@ -2397,6 +2405,25 @@ class Context
     OBJECT_METHOD = Object.instance_method(:method)
     STRING_TO_S = String.instance_method(:to_s)
     private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S
+
+    # Whether value's own to_json (its class's or a singleton one) decides what
+    # it writes, rather than String's, Array's or Hash's.
+    def own_wire_hook?(value)
+      owner = own_method_owner(value, :to_json)
+      case value
+      when String then !owner.equal?(STRING_TO_JSON_OWNER)
+      when Array then !owner.equal?(ARRAY_TO_JSON_OWNER)
+      when Hash then !owner.equal?(HASH_TO_JSON_OWNER)
+      else false
+      end
+    end
+
+    OBJECT_SINGLETON_METHODS = Object.instance_method(:singleton_methods)
+    private_constant :OBJECT_SINGLETON_METHODS
+
+    def singleton_wire_hook?(value)
+      OBJECT_SINGLETON_METHODS.bind_call(value, false).include?(:to_json)
+    end
 
     def own_method_owner(object, name)
       OBJECT_METHOD.bind_call(object, name).owner

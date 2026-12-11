@@ -973,7 +973,8 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    it "hands a configured serializer a non-cluster typed container as the caller set it" do
+    # A publisher (not a configured serializer: see the real-Client examples) receives the typed object.
+    it "hands a publisher a non-cluster typed container as the caller set it" do
       stamped = Class.new(Hash) do
         attr_accessor :timestamp
 
@@ -1030,27 +1031,215 @@ module ContextSwitchbackReviewSpec
       expect(seen[0][1].timestamp).to eq(43)
     end
 
-    it "isolates installed switchback keys on a goal-only publish" do
-      wire = +"city"
-      key = Class.new(String) { define_method(:to_s) { wire } }.new("city")
-      region = { key => +"Lisboa" }
+    # A real Client with a configured serializer: the regressions below go through Client#publish, so a
+    # bypass of the configured serializer, or a request that hands it the wrong objects, fails them.
+    def configured_client_publisher(serializer, puts)
+      http = Object.new
+      http.define_singleton_method(:put) do |_url, _query, _headers, body|
+        puts << body
+        DefaultHttpClient.default_response(200, "OK", "application/json", "{}")
+      end
+      config = ClientConfig.create
+      config.endpoint = "https://localhost/v1"
+      config.api_key = "test-api-key"
+      config.application = "website"
+      config.environment = "dev"
+      config.context_event_serializer = serializer
+      DefaultContextEventHandler.new(Client.create(config, http))
+    end
+
+    # Writes each row whose value has a typed timestamp as configuredEpochMs, and every key's wire text.
+    def stamping_serializer(edit = nil)
+      serializer = Object.new
+      serializer.define_singleton_method(:serialize) do |event|
+        edit&.call(event)
+        rows = event.attributes.map do |a|
+          value = a.value.respond_to?(:timestamp) ? { "configuredEpochMs" => a.value.timestamp } : a.value
+          { "name" => a.name.to_s, "value" => value }
+        end
+        JSON.generate("goals" => event.goals&.map(&:name), "exposures" => event.exposures&.map(&:name),
+                      "attributes" => rows)
+      end
+      serializer
+    end
+
+    def stamped_region(timestamp)
+      region = Class.new(Hash) do
+        attr_accessor :timestamp
+
+        define_method(:to_json) { |*args| { "city" => self["city"] }.to_json(*args) }
+      end.new
+      region["city"] = +"Lisboa"
+      region.timestamp = timestamp
+      region
+    end
+
+    it "hands a configured serializer a non-cluster typed container through a real Client" do
+      puts = []
+      context = create_context([switchback], attributes: {},
+                                             publisher: configured_client_publisher(stamping_serializer, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("meta", stamped_region(1_700_000_000_000))
+      context.track("goal")
+      context.publish
+      meta = JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "meta" }["value"]
+      expect(meta).to eq("configuredEpochMs" => 1_700_000_000_000)
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "hands a configured serializer an unchecked installed root's typed value in a split publish" do
+      puts = []
+      context = create_context([switchback, switchback(2, "exp_region", "region/city")], attributes: {},
+                               publisher: configured_client_publisher(stamping_serializer, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.set_attribute("region", stamped_region(42))
+      context.treatment("exp_sb")
+      context.set_attribute("city", +"Faro")
+      context.track("goal")
+      expect { context.publish }.not_to raise_error
+      expect(puts.length).to eq(2)
+      puts.each do |body|
+        region = JSON.parse(body)["attributes"].find { |a| a["name"] == "region" }["value"]
+        expect(region).to eq("configuredEpochMs" => 42)
+      end
+      expect(context.pending_count).to eq(0)
+    end
+
+    # The edit rewrites the wire text a key's to_s returns, found by the row's published name, as a
+    # configured serializer normalizing outbound keys would.
+    [["goal-only", false, 0], ["split, in the batch request", true, 0], ["split, in the fallback request", true, 1]]
+      .each do |label, split, edited_request|
+      it "keeps another installed switchback's key when a configured serializer edits it (#{label})" do
+        wire = +"city"
+        key = Class.new(String) { define_method(:to_s) { wire } }.new("city")
+        requests = 0
+        edit = lambda do |event|
+          index = requests
+          requests += 1
+          next unless index == edited_request
+
+          row = event.attributes.find { |a| a.name.to_s == "region" }
+          row.value.each_key { |k| k.to_s.replace("town") if k.to_s == "city" && !k.to_s.frozen? }
+        end
+        puts = []
+        context = create_context([switchback, switchback(2, "exp_region", "region/city")], attributes: {},
+                                 publisher: configured_client_publisher(stamping_serializer(edit), puts))
+        clock.now = ANCHOR + 10
+        context.set_attribute("city", +"Lisboa")
+        context.set_attribute("region", { key => +"Lisboa" })
+        if split
+          context.treatment("exp_sb")
+          context.set_attribute("city", +"Faro")
+        end
+        context.track("goal")
+        context.publish
+        expect(requests).to eq(split ? 2 : 1)
+        expect(wire).to eq("city")
+        expect(context.treatment("exp_region")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        expect(context.pending_count).to eq(1)
+      end
+    end
+
+    it "keeps a typed metadata Hash's siblings independent across split requests" do
+      meta = { "at" => Time.at(0).utc, "data" => +"original" }
       bodies = []
       publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
-        row = event.attributes.find { |a| a.name == "region" }
-        row.value.keys.first.replace("town") if event.goals && row&.value&.keys&.first && !row.value.keys.first.frozen?
+        event.attributes.find { |a| a.name == "meta" }.value["data"].replace("changed") if event.goals
         result
       end
-      second = switchback(2, "exp_other", "other/city")
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" }), second],
-                               attributes: { "region" => region, "other" => { "city" => +"Lisboa" } }, publisher: publisher)
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", +"Lisboa")
+      context.set_attribute("meta", meta)
+      context.treatment("exp_sb")
+      context.set_attribute("city", +"Faro")
       context.track("goal")
       context.publish
-      expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq("city" => "Lisboa")
-      expect(key.to_s).to eq("city")
-      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      expect(context.treatment("exp_other")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(bodies.length).to eq(2)
+      expect(bodies.map { |b| b["attributes"].find { |a| a["name"] == "meta" }["value"]["data"] }).to eq(%w[original original])
+      expect(meta["data"]).to eq("original")
+    end
+
+    it "keeps an installed root Array's per-instance JSON on a goal-only publish" do
+      city = [+"raw"]
+      city.define_singleton_method(:to_json) { |*| '"Lisboa"' }
+      bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", city)
+      context.track("goal")
+      context.publish
+      expect(bodies[0]["attributes"].find { |a| a["name"] == "city" }["value"]).to eq("Lisboa")
+    end
+
+    it "keeps a custom-JSON installed root's own keys on a goal-only publish" do
+      key = Class.new(String) { define_method(:to_s) { "city" } }.new("internal")
+      region = Class.new(Hash) { define_method(:to_json) { |*args| { "city" => fetch(key) }.to_json(*args) } }.new
+      region[key] = +"Lisboa"
+      raw_bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: json_publisher([], raw_bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      context.track("goal")
+      expect { context.publish }.not_to raise_error
+      expect(raw_bodies.last).to include('"value":{"city":"Lisboa"}')
+    end
+
+    # A response whose capability lookup raises, or is cut off by a caller deadline, is unclassified:
+    # close keeps its events queued, and a retry sends them.
+    [["raises", false], ["is interrupted by a caller deadline", true]].each do |label, deadline|
+      it "keeps a request queued when the response's capability lookup #{label}" do
+        lookups = 0
+        response = Object.new
+        response.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
+          lookups += 1
+          if name == :exception && lookups == 1
+            deadline ? sleep(0.5) : raise("lookup failed")
+          end
+          name == :success? || super(name, include_private)
+        end
+        response.define_singleton_method(:method_missing) do |name, *args|
+          name == :success? ? false : super(name, *args)
+        end
+        sent = []
+        context = split_publish_context(recording_publisher(sent, [response, OpenStruct.new(success?: true)]))
+        if deadline
+          expect { Timeout.timeout(0.05, Class.new(Timeout::Error)) { context.close } }.to raise_error(Timeout::Error)
+        else
+          expect { context.close }.to raise_error(RuntimeError, "lookup failed")
+        end
+        expect(context.pending_count).to eq(2)
+        context.close
+        expect(sent.length).to eq(3)
+        expect(context.closed?).to be(true)
+      end
+    end
+
+    it "queries a response's success? capability once per classification" do
+      asked = 0
+      checks = 0
+      response = Object.new
+      response.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
+        next super(name, include_private) unless name == :success?
+
+        asked += 1
+        asked == 1
+      end
+      response.define_singleton_method(:method_missing) do |name, *args|
+        next super(name, *args) unless name == :success?
+
+        checks += 1
+        false
+      end
+      sent = []
+      context = split_publish_context(recording_publisher(sent, [response]))
+      context.publish
+      expect([asked, checks]).to eq([1, 1])
+      expect(sent.length).to eq(1)
       expect(context.pending_count).to eq(2)
     end
 
