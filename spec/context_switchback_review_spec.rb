@@ -2912,6 +2912,18 @@ module ContextSwitchbackReviewSpec
       expect(context.send(:attributes).map { |a| a.name.to_s }).to eq(%w[tier city city])
     end
 
+    # The rows a split request carries are a list of its own even when they are the whole history.
+    it "gives a split request a list of its own when it carries the whole history" do
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      assignment = context.instance_variable_get(:@switchbacks).slots.values.first
+      rows = context.send(:serving_rows, assignment)
+      expect(rows).to eq(context.send(:attributes))
+      expect(rows).not_to equal(context.send(:attributes))
+    end
+
     # An ordinary publish hands the publisher the context's own rows (as 1.4.0 did); one that removes a
     # row there doesn't change which rows an earlier read saw, so its later exposure is still sent with
     # the served cluster.
