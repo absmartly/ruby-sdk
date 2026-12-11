@@ -598,6 +598,7 @@ module ContextSwitchbackReviewSpec
     # Copied keys keep the original wire fields: a key whose to_s names another key's Ruby text doesn't
     # merge with it, so the cluster served is the one the original attribute serializes.
     it "keeps distinct JSON keys distinct when copying keys whose to_s differs from their text" do
+      bodies = []
       raw_bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" },
                                            switchbackClusterValues: ["Lisboa"])],
@@ -716,6 +717,7 @@ module ContextSwitchbackReviewSpec
       region["city"] = +"Lisboa"
       region[key.new("same")] = +"Porto"
       region[key.new("same")] = +"Braga"
+      bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
                                attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
@@ -727,6 +729,7 @@ module ContextSwitchbackReviewSpec
     end
 
     it "keeps the checked cluster when an earlier publisher renames keys that compare by identity" do
+      bodies = []
       raw_bodies = []
       publisher = json_publisher(bodies, raw_bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
@@ -800,6 +803,7 @@ module ContextSwitchbackReviewSpec
       region = region_class.new.compare_by_identity
       region[city] = +"Lisboa"
       region[Class.new(String).new("other")] = +"Porto"
+      bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
                                attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
@@ -827,6 +831,7 @@ module ContextSwitchbackReviewSpec
       region = { "city" => +"Lisboa" }
       region[make.call("town", token)] = +"Faro"
       region[make.call("district", Struct.new(:value).new(2))] = +"Braga"
+      bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
                                attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
@@ -919,6 +924,7 @@ module ContextSwitchbackReviewSpec
       text = +"Lisboa"
       region = Object.new
       region.define_singleton_method(:to_json) { |*| { "city" => text }.to_json }
+      bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
                                attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
@@ -1028,6 +1034,7 @@ module ContextSwitchbackReviewSpec
       wire = +"city"
       key = Class.new(String) { define_method(:to_s) { wire } }.new("city")
       region = { key => +"Lisboa" }
+      bodies = []
       publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
@@ -1067,6 +1074,7 @@ module ContextSwitchbackReviewSpec
       region[:city] = +"Faro"
       region[key] = +"Lisboa"
       expect(JSON.parse(region.to_json)).to eq("city" => "Lisboa")
+      bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" },
                                            switchbackClusterValues: ["Lisboa"])],
                                attributes: {}, publisher: json_publisher(bodies))
@@ -1169,6 +1177,7 @@ module ContextSwitchbackReviewSpec
       end
       name = name_class.new("city")
       name.wire = +"city"
+      bodies = []
       publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
@@ -1398,6 +1407,7 @@ module ContextSwitchbackReviewSpec
     # can't change the checked cluster of a later exposure request.
     it "keeps nested cluster keys independent across planned requests" do
       key_class = Class.new(String)
+      bodies = []
       publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
@@ -1845,6 +1855,7 @@ module ContextSwitchbackReviewSpec
     # in place and rejects the request can't change the cluster the retry is credited to.
     it "keeps the served cluster when a publisher mutates a rejected separate request" do
       attempts = 0
+      bodies = []
       publisher = Object.new
       publisher.define_singleton_method(:publish) do |_context, event|
         attempts += 1
@@ -2014,6 +2025,7 @@ module ContextSwitchbackReviewSpec
       end
       geo = undupable.new
       geo.store("city", +"Lisboa")
+      bodies = []
       errors = []
       publisher = Object.new
       publisher.define_singleton_method(:publish) do |_context, event|
@@ -2067,6 +2079,7 @@ module ContextSwitchbackReviewSpec
     # same millisecond after the read is the Collector's later "city", so the exposure goes in a
     # request of its own with the value that was served.
     it "matches cluster attribute names by their serialized text" do
+      bodies = []
       publisher = Object.new
       publisher.define_singleton_method(:publish) do |_context, event|
         bodies << [event.exposures&.map(&:name), event.attributes&.map { |a| [a.name.to_s.encode("UTF-8"), a.value] }]
@@ -2106,6 +2119,7 @@ module ContextSwitchbackReviewSpec
 
     # The read's snapshot copies a cluster source named in UTF-16 too.
     it "keeps a UTF-16-named cluster value served when the caller changes it in place" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: bodies_publisher(bodies))
       clock.now = ANCHOR + 10
       city = +"Lisboa"
@@ -2120,6 +2134,7 @@ module ContextSwitchbackReviewSpec
 
     # The rewind fallback drops a later UTF-16-named value of the cluster source.
     it "drops a later UTF-16-named cluster value the read skipped from the fallback body" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: bodies_publisher(bodies))
       clock.now = ANCHOR + 10
       context.set_attribute("city", "Lisboa")
@@ -2144,6 +2159,7 @@ module ContextSwitchbackReviewSpec
       end
       geo = undupable.new
       geo.store("city", +"Lisboa")
+      bodies = []
       errors = []
       logger = Object.new
       logger.define_singleton_method(:handle_event) do |type, data|
@@ -2194,6 +2210,7 @@ module ContextSwitchbackReviewSpec
     # "città" after the read is the Collector's later "città": the exposure goes in a request of its
     # own with the value that was served.
     it "matches a binary UTF-8 cluster name by its published text" do
+      bodies = []
       context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "città" })],
                                attributes: {}, publisher: bodies_publisher(bodies))
       clock.now = ANCHOR + 10
@@ -3086,6 +3103,7 @@ module ContextSwitchbackReviewSpec
           wire.to_json(*args)
         end
       end
+      bodies = []
       city = wire_string.new("Lisboa")
       city.wire = +"Lisboa"
       publisher = json_publisher(bodies)
@@ -3108,6 +3126,7 @@ module ContextSwitchbackReviewSpec
     end
 
     it "copies the earlier exposure's cluster value in a batch of two periods" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       lisboa = +"Lisboa"
@@ -3121,6 +3140,7 @@ module ContextSwitchbackReviewSpec
     end
 
     it "copies the later of two same-millisecond cluster values" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       context.set_attribute("city", +"Lisboa")
@@ -3132,6 +3152,7 @@ module ContextSwitchbackReviewSpec
     end
 
     it "copies a later exposure's value written after an earlier one superseded a value" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       context.set_attribute("city", +"Lisboa")
@@ -3149,6 +3170,7 @@ module ContextSwitchbackReviewSpec
     # A value written after the batch's earliest exposure is copied even when an older value of the
     # same source is superseded: changing it in place after the check reaches no request.
     it "copies a value written after the earliest exposure in every request of a split batch" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       context.set_attribute("city", +"Lisboa")
@@ -3167,6 +3189,7 @@ module ContextSwitchbackReviewSpec
     # A kept (superseded) value is reused only while the write that superseded it keeps its name: once
     # that name is renamed in place, the older value is selected again, and copied.
     it "copies a superseded value again once the write that superseded it is renamed" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       lisboa = +"Lisboa"
@@ -3641,6 +3664,7 @@ module ContextSwitchbackReviewSpec
     # The same when the publish itself first keeps the superseded record: two writes in the
     # exposure's millisecond after its read supersede the served value only in the batch.
     it "isolates a batch row whose superseded record the publish created" do
+      bodies = []
       publisher = json_publisher(bodies)
       edited = false
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
@@ -3667,6 +3691,7 @@ module ContextSwitchbackReviewSpec
     # A publisher editing a delivered request's values in place, a current cluster value or a
     # superseded one, changes neither a later assignment nor a later request's attribution.
     it "isolates values a publisher edits in place from later periods" do
+      bodies = []
       publisher = json_publisher(bodies)
       edited = false
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
@@ -3696,6 +3721,7 @@ module ContextSwitchbackReviewSpec
     end
 
     it "copies a historical fallback before checking an exposure earlier than the slot read" do
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       city = +"Lisboa"
@@ -3719,6 +3745,7 @@ module ContextSwitchbackReviewSpec
           (published_name || "city").to_json(*args)
         end
       end
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       city = +"Lisboa"
@@ -3766,6 +3793,7 @@ module ContextSwitchbackReviewSpec
           (state && state.depth == 1 ? "town" : "city").to_json(state)
         end
       end
+      bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       context.set_attribute(depth_name.new("town"), "Lisboa")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
