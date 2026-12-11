@@ -525,7 +525,6 @@ module ContextSwitchbackClusterSpec
       expect(body.exposures.map(&:exposed_at)).to eq([ANCHOR + 20])
       expect(collector_cluster(body, body.exposures[0], "city")).to eq("Lisboa")
       expect(body.attributes.map { |a| [a.value, a.set_at] }).to eq([["Lisboa", ANCHOR + 20]])
-      # Stamped in a row of its own: the context's row keeps the time it was set.
       expect(context.send(:attributes).map(&:set_at)).to eq([ANCHOR + 30])
     end
 

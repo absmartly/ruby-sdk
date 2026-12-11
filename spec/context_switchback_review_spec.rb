@@ -966,7 +966,7 @@ module ContextSwitchbackReviewSpec
     end
 
     # Custom attribute objects are published as set (as in 1.4.0, Java and JS), so each request
-    # carries what the caller's own serializer writes; round 24's three cases follow.
+    # carries what the caller's own serializer writes.
     it "keeps a custom-JSON root's serializer recovery when its key's comparison raises" do
       key = Class.new(String) do
         define_method(:eql?) { |other| other.instance_of?(String) ? raise(ArgumentError, "incomparable") : super(other) }
@@ -2887,6 +2887,52 @@ module ContextSwitchbackReviewSpec
     end
 
     # The rows a long-running context's reads see are not retained beyond its periods' slots.
+    # Every request of a split publish hands the publisher a list of its own: a configured serializer
+    # filtering rows in place sends the exposure's request too, and the context's rows stay as set.
+    it "lets a configured serializer filter each split request's attribute list in place" do
+      serializer = Object.new
+      serializer.define_singleton_method(:serialize) do |event|
+        event.attributes&.reject! { |a| a.name.to_s == "tier" }
+        DefaultContextEventSerializer.new.serialize(event)
+      end
+      puts = []
+      context = create_context([switchback], attributes: { "tier" => "gold" },
+                                             publisher: configured_client_publisher(serializer, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      context.publish
+      bodies = puts.map { |body| JSON.parse(body) }
+      expect(bodies.length).to eq(2)
+      exposure_body = bodies.find { |b| b["exposures"] }
+      expect(exposure_body["attributes"].map { |a| [a["name"], a["value"]] }).to eq([%w[city Lisboa]])
+      expect(context.pending_count).to eq(0)
+      expect(context.send(:attributes).map { |a| a.name.to_s }).to eq(%w[tier city city])
+    end
+
+    # Queued exposures of a long-running context keep how much of the attribute history their read saw,
+    # not a list of it each: the retained array slots grow with the history, not its square.
+    it "does not retain an attribute list per queued period" do
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      retained = lambda do
+        GC.start
+        ObjectSpace.each_object(Array).sum do |array|
+          array.length.positive? && array.all? { |item| item.is_a?(Attribute) } ? array.length : 0
+        end
+      end
+      400.times do |i|
+        context.set_attribute("city", "city#{i % 4}")
+        context.treatment("exp_sb")
+        clock.now += HOUR
+      end
+      expect(context.pending_count).to eq(400)
+      # The context's own history, plus a few transient lists.
+      expect(retained.call).to be < 3 * 400
+    end
+
     it "retains no per-period snapshot state" do
       # A publisher that keeps no event, so only the context can retain attributes.
       publisher = Object.new
@@ -3261,9 +3307,6 @@ module ContextSwitchbackReviewSpec
       context.publish
       expect(credited_clusters(bodies)).to eq(["Lisboa"])
     end
-
-    # A publisher that keeps or edits the attribute rows of any request it is given can't change a
-    # later switchback period: Lisboa (variant 1) at +10, Faro (variant 0) at +11.
 
     def row_editing_publisher(&edit)
       publisher = Object.new

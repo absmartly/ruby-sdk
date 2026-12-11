@@ -1029,13 +1029,14 @@ class Context
       separate
     end
 
-    # The units and the attribute rows set by the slot's read, carrying the
-    # caller's values as set. Should a clock rewind leave the attributes the
-    # read selected after exposedAt, those are sent stamped at exposedAt
-    # instead, in rows of their own.
+    # The units and the attribute rows set by the slot's read (the first rows
+    # of the context's history, which only grows), in a list of the request's
+    # own, carrying the caller's values as set. Should a clock rewind leave
+    # the attributes the read selected after exposedAt, those are sent
+    # stamped at exposedAt instead, in rows of their own.
     def served_payload(assignment, exposed_at)
       units = assignment.serving_units
-      read = assignment.serving_attributes
+      read = @attributes.first(assignment.serving_attribute_count)
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
@@ -2137,13 +2138,6 @@ class Context
       end
     end
 
-    # The attribute rows set so far, as the read sees them. Their values are
-    # the caller's objects: changing one in place after set_attribute is
-    # unsupported, as in the Java and JavaScript SDKs.
-    def serving_snapshot
-      @attributes.dup.freeze
-    end
-
     # An attribute name as the published JSON writes it (UTF-8 text, so a
     # UTF-16 "city" is the Collector's "city"), trimmed. Names that have no
     # UTF-8 form never match a cluster path.
@@ -2222,14 +2216,17 @@ class Context
       serving = cached&.serving
       read_at = cached&.serving_read_at
       units = cached&.serving_units
-      attributes = cached&.serving_attributes
+      attribute_count = cached&.serving_attribute_count
       if serving.nil? || serving.status == Absmartly::Switchback::Serving::ABSENT
         # The units and the attributes set so far, as the read sees them; an
         # exposure that the final payload no longer resolves to this cluster is
-        # published with these.
+        # published with these. The attribute history only grows, so the slot
+        # keeps how many rows the read saw rather than a list of its own.
+        # Their values are the caller's objects: changing one in place after
+        # set_attribute is unsupported, as in the Java and JavaScript SDKs.
         units = @units.transform_keys(&:to_s).freeze
-        attributes = serving_snapshot
-        serving = resolve_switchback_serving(entry, now, units, attributes)
+        attribute_count = @attributes.length
+        serving = resolve_switchback_serving(entry, now, units, @attributes)
         read_at = now
       end
 
@@ -2244,7 +2241,7 @@ class Context
       assignment.serving = serving
       assignment.serving_read_at = read_at
       assignment.serving_units = units
-      assignment.serving_attributes = attributes
+      assignment.serving_attribute_count = attribute_count
       assignment.switchback_entry = entry
       assignment.id = entry.data.id
       if override.nil?
@@ -2538,7 +2535,7 @@ class Assignment
                 :rule_override, :rule_variant, :rule_missing_unit, :rule_key,
                 :suppressed, :holdouts, :matched_holdouts, :holdout_assignments, :holdout_arm_count,
                 :switchback, :serving, :switchback_silent, :custom_assignment, :switchback_key,
-                :serving_read_at, :switchback_entry, :serving_units, :serving_attributes
+                :serving_read_at, :switchback_entry, :serving_units, :serving_attribute_count
 
   def initialize
     @variant = 0
