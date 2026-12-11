@@ -1420,11 +1420,26 @@ module ContextSwitchbackReviewSpec
       expect(copy.to_json).to eq('{"city":"Lisboa"}')
     end
 
+    it "finds a copied key by plain text when the caller's key's eql? raises" do
+      key = Class.new(String) do
+        define_method(:to_s) { "city" }
+        define_method(:eql?) { |_other| raise "no eql?" }
+      end.new("internal")
+      region = { key => +"Lisboa" }
+      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
+      expect(region["internal"]).to eq("Lisboa")
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      expect(copy["internal"]).to eq("Lisboa")
+      # Array#& asks the copied key's own eql? about the plain String.
+      expect(copy.keys & ["internal"]).to eq(["internal"])
+    end
+
     it "copies an installed root whose class undefines to_json but which has its own" do
       region = Class.new(Hash) { undef_method :to_json }.new
       region["city"] = +"Lisboa"
       region.define_singleton_method(:to_json) { |*args| { "city" => self["city"] }.to_json(*args) }
-      publisher = json_publisher([])
+      raw_bodies = []
+      publisher = json_publisher([], raw_bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
         event.attributes.find { |a| a.name.to_s == "region" }.value["city"].replace("Faro") if event.goals
@@ -1436,6 +1451,7 @@ module ContextSwitchbackReviewSpec
       context.set_attribute("region", region)
       context.track("goal")
       context.publish
+      expect(raw_bodies.last).to include('"name":"region","value":{"city":"Lisboa"}')
       expect(region["city"]).to eq("Lisboa")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
     end
