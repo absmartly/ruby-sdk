@@ -2887,6 +2887,20 @@ module ContextSwitchbackReviewSpec
     end
 
     # The rows a long-running context's reads see are not retained beyond its periods' slots.
+    # A plain String cluster value or name is read as its own text, as in Java and JS: a per-object
+    # to_json on it is unsupported for cluster attributes and doesn't change the cluster served.
+    it "serves a plain String cluster value and name by their text, ignoring a per-object to_json" do
+      value = +"Lisboa"
+      value.define_singleton_method(:to_json) { |*args| "Faro".to_json(*args) }
+      name = +"city"
+      name.define_singleton_method(:to_json) { |*args| "town".to_json(*args) }
+      context = create_context([switchback], attributes: {})
+      clock.now = ANCHOR + 10
+      context.set_attribute(name, value)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+    end
+
     # Every request of a split publish hands the publisher a list of its own: a configured serializer
     # filtering rows in place sends the exposure's request too, and the context's rows stay as set.
     it "lets a configured serializer filter each split request's attribute list in place" do
