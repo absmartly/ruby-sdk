@@ -1007,7 +1007,11 @@ class Context
 
     # Roots of every installed switchback source, including ones not yet exposed.
     def switchback_source_roots
-      @state.index.each_value.filter_map { |entry| entry.switchback&.source_roots }.compact.reduce(&:merge) || Set.new
+      roots = Set.new
+      @state.index.each_value do |entry|
+        roots.merge(entry.switchback.source_roots) if entry.switchback&.source_roots
+      end
+      roots
     end
 
     # Publisher-owned snapshots do not share attribute rows or copyable values
