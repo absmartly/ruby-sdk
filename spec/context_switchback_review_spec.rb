@@ -1189,6 +1189,83 @@ module ContextSwitchbackReviewSpec
       expect(raw_bodies.last).to include('"value":{"city":"Lisboa"}')
     end
 
+    # A custom-JSON installed root's changing keys are replaced by their own text, so its serializer still
+    # finds them and an earlier publisher's rename can't reach the caller's Hash or the next read.
+    [
+      ["a Hash subclass's to_json", false],
+      ["a singleton to_json", true]
+    ].each do |label, singleton|
+      it "keeps a custom-JSON installed root's keys from a goal-only publisher rename (#{label})" do
+        key = Class.new(String).new("city")
+        writer = ->(hash) { hash.transform_keys(&:to_s).to_json }
+        region = singleton ? {} : Class.new(Hash) { define_method(:to_json) { |*| writer.call(self) } }.new
+        region.define_singleton_method(:to_json) { |*| writer.call(self) } if singleton
+        region[key] = +"Lisboa"
+        publisher = json_publisher([])
+        allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
+          result = original.call(c, event)
+          row = event.attributes.find { |a| a.name.to_s == "region" }
+          row.value.each_key { |k| k.replace("town") if k == "city" && !k.frozen? } if event.goals
+          result
+        end
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                                 attributes: {}, publisher: publisher)
+        clock.now = ANCHOR + 10
+        context.set_attribute("region", region)
+        context.track("goal")
+        context.publish
+        expect(key).to eq("city")
+        expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+        expect(context.pending_count).to eq(1)
+      end
+    end
+
+    it "hands a configured serializer a typed value nested in a non-cluster Hash as the caller's object" do
+      typed = stamped_region(7)
+      seen = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        seen << event.attributes.find { |a| a.name == "meta" }.value["inner"]
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("meta", { "inner" => typed, "sibling" => +"x" })
+      context.track("goal")
+      context.publish
+      expect(seen.length).to eq(1)
+      expect(seen[0]).to equal(typed)
+      expect(seen[0].timestamp).to eq(7)
+    end
+
+    it "hands a configured serializer a goal-only installed root's typed value through a real Client" do
+      puts = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: configured_client_publisher(stamping_serializer, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", stamped_region(42))
+      context.track("goal")
+      context.publish
+      region = JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
+      expect(region).to eq("configuredEpochMs" => 42)
+    end
+
+    # An installed root whose class overrides method or singleton_methods is still inspected through
+    # Object's own, so it is copied, not handed out as the caller's object.
+    %i[method singleton_methods].each do |overridden|
+      it "copies an installed root whose class overrides #{overridden}" do
+        region = Class.new(Hash) do
+          define_method(overridden) { |*| raise "no #{overridden}" }
+          define_method(:to_json) { |*args| { "city" => self["city"] }.to_json(*args) }
+        end.new
+        region["city"] = +"Lisboa"
+        copy = context_for_copy.send(:copy_attribute_value, region)
+        expect(copy).not_to equal(region)
+        expect(copy.to_json).to eq('{"city":"Lisboa"}')
+        expect(copy["city"]).not_to equal(region["city"])
+      end
+    end
+
     # A response whose capability lookup raises, or is cut off by a caller deadline, is unclassified:
     # close keeps its events queued, and a retry sends them.
     [["raises", false], ["is interrupted by a caller deadline", true]].each do |label, deadline|

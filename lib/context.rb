@@ -2341,10 +2341,11 @@ class Context
         copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1, keys: keys) }
         # clone shares mutable keys a Hash doesn't copy itself (those of a
         # String subclass, or of an identity-compared Hash). An installed
-        # root's are replaced, unless its own to_json decides what it writes
-        # (it may read them by object); any other attribute keeps the
-        # caller's, so its serializer finds them as set.
-        copy_hash_keys(copy) if keys && !own_wire_hook?(value)
+        # root's are replaced: by their wire text, or, when its own to_json
+        # decides what it writes (and may read them by their text), by their
+        # own text. Any other attribute keeps the caller's, so its serializer
+        # finds them as set.
+        copy_hash_keys(copy, own_text: own_wire_hook?(value)) if keys
       end
       copy
     rescue Timeout::Error
@@ -2372,7 +2373,7 @@ class Context
     # name keep the last value, as a JSON reader takes them. A key with no
     # String text is left out. A frozen plain String writes itself and can't
     # change, so it is kept, and an identity lookup by it still finds it.
-    def copy_hash_keys(hash)
+    def copy_hash_keys(hash, own_text: false)
       # With a block: without one, Hash#each_key's enumerator dispatches to
       # the subclass's own each_key.
       changing = false
@@ -2381,7 +2382,10 @@ class Context
 
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
-        copied = changing_string_key?(key) ? wire_text_key(key) : key
+        copied = if !changing_string_key?(key) then key
+        elsif own_text then String.new(key).freeze
+        else wire_text_key(key)
+        end
         next if copied.equal?(COPY_FAILED)
 
         # Deleted first, so a key the copy already holds moves to the end:
