@@ -1013,22 +1013,19 @@ class Context
       attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
         name = materialize_wire_field(name, :name, name) if roots && name.is_a?(String) && custom_wire_value?(name)
-        value = if roots&.include?(cluster_name(name)) || custom_container_json?(attribute.value)
+        value = if roots&.include?(cluster_name(name))
           snapshot_value(attribute.value)
         else
-          copy_attribute_value(attribute.value)
+          copy_attribute_value(attribute.value, keys: false)
         end
         Attribute.new(name, value, attribute.set_at)
       end
     end
 
-    # A value as the request will carry it. Custom JSON is rendered from the
-    # caller's own object, before any copy, so its serializer sees exactly
-    # what it would see when published; any other value is copied. Rendered
-    # for every cluster source, and for any other attribute only when a
-    # String, Array or Hash in it has its own to_json (the one case the key
-    # copy could change what its serializer reads), so a publisher still
-    # receives a Time or Struct as the caller set it.
+    # A cluster source's value as the request will carry it: custom JSON is
+    # rendered from the caller's own object, before any copy, so its
+    # serializer sees what it would see when published; any other value is
+    # copied.
     def snapshot_value(value)
       return copy_attribute_value(value) unless custom_wire_value?(value)
 
@@ -1047,37 +1044,23 @@ class Context
       when String then own_method_owner(value, :to_json) != STRING_TO_JSON_OWNER
       when Array
         own_method_owner(value, :to_json) != ARRAY_TO_JSON_OWNER ||
-          value.any? { |item| custom_wire_value?(item, seen, depth + 1) }
+          ARRAY_ANY.bind_call(value) { |item| custom_wire_value?(item, seen, depth + 1) }
       when Hash
         own_method_owner(value, :to_json) != HASH_TO_JSON_OWNER ||
-          value.any? { |key, item| custom_wire_value?(key, seen, depth + 1) || custom_wire_value?(item, seen, depth + 1) }
+          HASH_ANY.bind_call(value) do |key, item|
+            custom_wire_value?(key, seen, depth + 1) || custom_wire_value?(item, seen, depth + 1)
+          end
       when NilClass, TrueClass, FalseClass, Numeric, Symbol then false
       else true
-      end
-    end
-
-    # Whether an Array or Hash in value, to the depth the copy goes, has its
-    # own to_json: the one serializer the key copy could change (it may read
-    # the container by its keys). Strings and keys are written by their own
-    # text, which the copy keeps, so they aren't inspected.
-    def custom_container_json?(value, seen = nil, depth = 0)
-      return false unless value.is_a?(Array) || value.is_a?(Hash)
-      return false if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH || seen&.key?(value)
-
-      (seen ||= {}.compare_by_identity)[value] = true
-      if value.is_a?(Array)
-        own_method_owner(value, :to_json) != ARRAY_TO_JSON_OWNER ||
-          value.any? { |item| custom_container_json?(item, seen, depth + 1) }
-      else
-        own_method_owner(value, :to_json) != HASH_TO_JSON_OWNER ||
-          value.any? { |_key, item| custom_container_json?(item, seen, depth + 1) }
       end
     end
 
     STRING_TO_JSON_OWNER = String.instance_method(:to_json).owner
     ARRAY_TO_JSON_OWNER = Array.instance_method(:to_json).owner
     HASH_TO_JSON_OWNER = Hash.instance_method(:to_json).owner
-    private_constant :STRING_TO_JSON_OWNER, :ARRAY_TO_JSON_OWNER, :HASH_TO_JSON_OWNER
+    ARRAY_ANY = Array.instance_method(:any?)
+    HASH_ANY = Hash.instance_method(:any?)
+    private_constant :STRING_TO_JSON_OWNER, :ARRAY_TO_JSON_OWNER, :HASH_TO_JSON_OWNER, :ARRAY_ANY, :HASH_ANY
 
     def materialize_wire_field(value, field, fallback)
       Absmartly::Switchback.attribute_json(value, field)
@@ -2312,7 +2295,7 @@ class Context
     # replaced in place, never through []=, so a subclass that rewrites keys
     # is copied as is. Nesting deeper than a cluster path reads, and a value
     # that dup does not copy or whose copy raises, are kept as they are.
-    def copy_attribute_value(value, copies = {}.compare_by_identity, depth = 0)
+    def copy_attribute_value(value, copies = {}.compare_by_identity, depth = 0, keys: true)
       return value unless value.is_a?(String) || value.is_a?(Array) || value.is_a?(Hash)
       return value if value.frozen? && value.is_a?(String)
       return copies[value] if copies.key?(value)
@@ -2323,12 +2306,14 @@ class Context
 
       copies[value] = copy
       if copy.is_a?(Array)
-        copy.map! { |item| copy_attribute_value(item, copies, depth + 1) }
+        copy.map! { |item| copy_attribute_value(item, copies, depth + 1, keys: keys) }
       elsif copy.is_a?(Hash)
-        copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1) }
+        copy.transform_values! { |item| copy_attribute_value(item, copies, depth + 1, keys: keys) }
         # dup shares mutable keys a Hash doesn't copy itself (those of a
-        # String subclass, or of an identity-compared Hash).
-        copy_hash_keys(copy)
+        # String subclass, or of an identity-compared Hash). A cluster
+        # source's are replaced; any other attribute keeps the caller's, so
+        # its serializer finds them as set.
+        copy_hash_keys(copy) if keys
       end
       copy
     rescue Timeout::Error
@@ -2342,7 +2327,8 @@ class Context
     HASH_REPLACE = Hash.instance_method(:replace)
     HASH_CLEAR = Hash.instance_method(:clear)
     HASH_STORE = Hash.instance_method(:store)
-    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE
+    HASH_DELETE = Hash.instance_method(:delete)
+    private_constant :HASH_EACH_KEY, :HASH_EACH_PAIR, :HASH_REPLACE, :HASH_CLEAR, :HASH_STORE, :HASH_DELETE
 
     # Gives a copied Hash keys of its own, through Hash's own methods, so a
     # subclass overriding each_key, each_pair, replace or store can't break
@@ -2365,7 +2351,12 @@ class Context
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
         copied = changing_string_key?(key) ? wire_text_key(key) : key
-        HASH_STORE.bind_call(fresh, copied, item) unless copied.equal?(COPY_FAILED)
+        next if copied.equal?(COPY_FAILED)
+
+        # Deleted first, so a key the copy already holds moves to the end:
+        # each name's last value stays last, as the original JSON orders it.
+        HASH_DELETE.bind_call(fresh, copied)
+        HASH_STORE.bind_call(fresh, copied, item)
       end
       HASH_REPLACE.bind_call(hash, fresh)
     rescue Timeout::Error

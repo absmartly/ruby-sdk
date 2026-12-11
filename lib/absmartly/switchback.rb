@@ -11,8 +11,45 @@ module Absmartly
     # The default request writes attribute fields inside attributes' row hashes.
     # Resolve custom JSON at that same depth, including nested values.
     def self.attribute_json(value, field = :value)
-      JSON.parse({ attributes: [{ field => value }] }.to_json)["attributes"][0][field.to_s]
+      JSON.parse({ attributes: [{ field => value }] }.to_json, decimal_class: WireNumber)["attributes"][0][field.to_s]
     end
+
+    # A JSON number decoded so the request writes the same value: a Float
+    # when it holds that exact decimal, otherwise the serializer's own text,
+    # so a high-precision decimal isn't rounded and an out-of-range one
+    # doesn't become an unwritable Infinity.
+    class WireNumber
+      # Beyond this exponent the exactness check would build huge rationals,
+      # or (far below zero) read the number as 0; such numbers keep their
+      # text, which is always exact.
+      MAX_CHECKED_EXPONENT = 400
+
+      def self.new(text)
+        float = Float(text)
+        return float if float.finite? && exact?(text, float)
+
+        super
+      end
+
+      def self.exact?(text, float)
+        text[/[eE]([+-]?\d+)\z/, 1].to_i.abs <= MAX_CHECKED_EXPONENT && Rational(text) == Rational(float.to_s)
+      end
+
+      def initialize(text)
+        super()
+        @text = text.dup.freeze
+        freeze
+      end
+
+      def to_json(*)
+        @text
+      end
+
+      def to_s
+        @text
+      end
+    end
+    private_constant :WireNumber
 
     # Balanced-block switchback assignment. Port of the platform's
     # SwitchbackAssignment (murmur3_32, seed 0):

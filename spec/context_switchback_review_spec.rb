@@ -521,14 +521,21 @@ module ContextSwitchbackReviewSpec
     it "propagates a caller Timeout from copying a split snapshot" do
       deadline = Class.new(Timeout::Error)
       sent = []
+      armed = false
       blocking = Class.new(String) do
         define_method(:to_s) do
-          sleep 0.5
-          "billing"
+          sleep 0.5 if armed
+          "zone"
         end
-      end.new("billing")
-      context = split_publish_context(recording_publisher(sent, [OpenStruct.new(success?: true)]))
-      context.set_attribute("billing", { blocking => +"pro" })
+      end.new("zone")
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: recording_publisher(sent, [OpenStruct.new(success?: true)]))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", { "city" => +"Lisboa", blocking => +"pro" })
+      context.treatment("exp_sb")
+      context.set_attribute("region", { "city" => +"Faro" })
+      context.track("goal")
+      armed = true
       expect { Timeout.timeout(0.05, deadline) { context.publish } }.to raise_error(deadline)
       expect(sent).to be_empty
       expect(context.pending_count).to eq(2)
@@ -928,8 +935,7 @@ module ContextSwitchbackReviewSpec
       expect(slot.serving_attributes.find { |a| a.name == "region" }.value).to eq("city" => "Lisboa")
     end
 
-    # Any attribute's custom JSON is rendered from the caller's object, so a serializer reading by its own
-    # keys sees them as published, cluster source or not.
+    # A non-cluster attribute keeps its own keys, so a serializer reading by them finds them as set.
     [
       ["a key whose to_s differs from its text", false],
       ["a mutable plain key in an identity Hash", true]
@@ -951,32 +957,99 @@ module ContextSwitchbackReviewSpec
       end
     end
 
-    it "renders a non-cluster attribute whose custom-JSON container is nested in a Hash or an Array" do
-      key = Class.new(String) { define_method(:to_s) { "city" } }.new("a")
-      inner = Class.new(Hash) { define_method(:to_json) { |*args| { "x" => self[key] }.to_json(*args) } }.new
-      inner[key] = +"v"
-      [{ "outer" => inner }, [inner]].each do |value|
-        rendered = context_for_copy.send(:publish_attributes, [Attribute.new("meta", value, 1)], Set["city"])
-        expect(rendered[0].value.to_json).to eq(value.to_json)
+    it "hands a configured serializer a non-cluster typed container as the caller set it" do
+      stamped = Class.new(Hash) do
+        attr_accessor :timestamp
+
+        define_method(:to_json) { |*args| { "epochMs" => timestamp }.to_json(*args) }
       end
+      meta = stamped.new
+      meta["kind"] = +"signup"
+      meta.timestamp = 1_700_000_000_000
+      serialized = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        serialized << event.attributes.find { |a| a.name == "meta" }.value.timestamp
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
+      clock.now = ANCHOR + 10
+      context.set_attribute("meta", meta)
+      context.track("goal")
+      context.publish
+      expect(serialized).to eq([1_700_000_000_000])
+      expect(context.pending_count).to eq(0)
     end
 
-    it "checks a cyclic or deeply nested non-cluster attribute without failing" do
-      cyclic = [+"x"]
-      cyclic << cyclic
-      deep = [+"x"]
-      10_000.times { deep = [deep] }
-      # Shared but acyclic: each level holds the one below twice, so only the guard keeps the walk linear.
-      wide = [+"x"]
-      64.times { wide = [wide, wide] }
-      expect(context_for_copy.send(:custom_container_json?, cyclic)).to be(false)
-      expect(context_for_copy.send(:custom_container_json?, deep)).to be(false)
-      expect(Timeout.timeout(5) { context_for_copy.send(:custom_container_json?, wide) }).to be(false)
+    it "keeps the cluster the original JSON's last value names when key types share a name" do
+      key = Class.new(String) { define_method(:to_s) { "city" } }.new("internal")
+      region = { "city" => +"Porto" }
+      region[:city] = +"Faro"
+      region[key] = +"Lisboa"
+      expect(JSON.parse(region.to_json)).to eq("city" => "Lisboa")
+      bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" },
+                                           switchbackClusterValues: ["Lisboa"])],
+                               attributes: {}, publisher: json_publisher(bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(1)
+      context.track("goal")
+      context.publish
+      expect(JSON.parse(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"].to_json))
+        .to eq("city" => "Lisboa")
     end
 
-    it "inspects a container whose method raises through Object's own method" do
-      list = Class.new(Array) { define_method(:method) { |_name| raise NameError, "no method" } }.new([+"x"])
-      expect(context_for_copy.send(:custom_container_json?, list)).to be(false)
+    # A cluster source's custom JSON is rendered for the check, and its numbers keep their text: a
+    # high-precision decimal isn't rounded and an out-of-range one doesn't fail the request.
+    it "keeps a rendered cluster source's numbers as its serializer wrote them" do
+      region = Object.new
+      region.define_singleton_method(:to_json) do |*|
+        '{"city":"Lisboa","precise":0.123456789012345678901,"huge":1e400,"plain":2.5}'
+      end
+      raw_bodies = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: json_publisher([], raw_bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      context.set_attribute("region", { "city" => +"Faro" })
+      context.track("goal")
+      expect { context.publish }.not_to raise_error
+      exposure_body = raw_bodies.find { |body| body.include?('"exposures"') }
+      expect(exposure_body).to include('"precise":0.123456789012345678901', '"huge":1e400', '"plain":2.5')
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "publishes a non-cluster custom JSON's numbers as its serializer wrote them" do
+      meta = Class.new(Hash) { define_method(:to_json) { |*| '{"number":0.123456789012345678901,"huge":1e400}' } }.new
+      raw_bodies = []
+      context = create_context([switchback], attributes: {}, publisher: json_publisher([], raw_bodies))
+      clock.now = ANCHOR + 10
+      context.set_attribute("meta", meta)
+      context.track("goal")
+      expect { context.publish }.not_to raise_error
+      expect(raw_bodies.last).to include('"number":0.123456789012345678901', '"huge":1e400')
+    end
+
+    it "scans a cluster source Array or Hash through its class's own traversal" do
+      list = Class.new(Array) { define_method(:any?) { |*| raise "no any?" } }.new([+"ok"])
+      table = Class.new(Hash) { define_method(:any?) { |*| raise "no any?" } }.new
+      table["city"] = +"ok"
+      expect(context_for_copy.send(:custom_wire_value?, list)).to be(false)
+      expect(context_for_copy.send(:custom_wire_value?, table)).to be(false)
+    end
+
+    # Ruby's Rational reads an exponent this far below zero as 0, so only the bound keeps it from being
+    # taken as an exact 0.0.
+    ["1e400000", "1e-40000000"].each do |text|
+      it "keeps an extreme exponent's text (#{text})" do
+        value = Object.new
+        value.define_singleton_method(:to_json) { |*| text }
+        rendered = Timeout.timeout(5) { Absmartly::Switchback.attribute_json(value) }
+        expect(JSON.generate([rendered])).to eq("[#{text}]")
+      end
     end
 
     it "hands a publisher a non-cluster Time attribute as the caller set it" do
@@ -2942,8 +3015,7 @@ module ContextSwitchbackReviewSpec
       publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
-        # The request carries the rendered text; the callback edits the caller's own object instead.
-        city.wire.replace("Porto") if event.goals
+        event.attributes.find { |a| a.name == "other" }.value.wire.replace("Porto") if event.goals
         result
       end
       context = create_context([switchback], attributes: {}, publisher: publisher)
