@@ -19,9 +19,8 @@ module Absmartly
     # so a high-precision decimal isn't rounded and an out-of-range one
     # doesn't become an unwritable Infinity.
     class WireNumber
-      # Beyond this exponent the exactness check would build huge rationals,
-      # or (far below zero) read the number as 0; such numbers keep their
-      # text, which is always exact.
+      # Beyond this exponent the exactness check would build huge rationals;
+      # such numbers keep their text, which is always exact.
       MAX_CHECKED_EXPONENT = 400
 
       def self.new(text)
@@ -32,7 +31,7 @@ module Absmartly
       end
 
       def self.exact?(text, float)
-        text[/[eE]([+-]?\d+)\z/, 1].to_i.abs <= MAX_CHECKED_EXPONENT && Rational(text) == Rational(float.to_s)
+        text[/[eE]([+-]?\d+)\z/, 1].to_i.abs <= MAX_CHECKED_EXPONENT && Kernel.Rational(text) == Kernel.Rational(float.to_s)
       end
 
       def initialize(text)

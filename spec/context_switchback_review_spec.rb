@@ -957,6 +957,22 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    it "keeps the caller's keys for a non-cluster custom-JSON container nested in a Hash or an Array" do
+      key = Class.new(String) { define_method(:to_s) { "city" } }.new("a")
+      inner = Class.new(Hash) { define_method(:to_json) { |*args| { "x" => self[key] }.to_json(*args) } }.new
+      inner[key] = +"v"
+      [{ "outer" => inner }, [inner]].each do |meta|
+        bodies = []
+        context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+        clock.now = ANCHOR + 10
+        context.set_attribute("city", +"Lisboa")
+        context.set_attribute("meta", meta)
+        context.treatment("exp_sb")
+        context.publish
+        expect(bodies[0]["attributes"].find { |a| a["name"] == "meta" }["value"]).to eq(JSON.parse(meta.to_json))
+      end
+    end
+
     it "hands a configured serializer a non-cluster typed container as the caller set it" do
       stamped = Class.new(Hash) do
         attr_accessor :timestamp
@@ -1041,8 +1057,6 @@ module ContextSwitchbackReviewSpec
       expect(context_for_copy.send(:custom_wire_value?, table)).to be(false)
     end
 
-    # Ruby's Rational reads an exponent this far below zero as 0, so only the bound keeps it from being
-    # taken as an exact 0.0.
     ["1e400000", "1e-40000000"].each do |text|
       it "keeps an extreme exponent's text (#{text})" do
         value = Object.new
@@ -1050,6 +1064,15 @@ module ContextSwitchbackReviewSpec
         rendered = Timeout.timeout(5) { Absmartly::Switchback.attribute_json(value) }
         expect(JSON.generate([rendered])).to eq("[#{text}]")
       end
+    end
+
+    # A finite number past the exponent bound keeps its text without being built as a Rational.
+    it "never builds an exact value past the exponent bound" do
+      allow(Kernel).to receive(:Rational).and_call_original
+      value = Object.new
+      value.define_singleton_method(:to_json) { |*| "[2.5,1e-401]" }
+      expect(JSON.generate(Absmartly::Switchback.attribute_json(value))).to eq("[2.5,1e-401]")
+      expect(Kernel).not_to have_received(:Rational).with("1e-401")
     end
 
     it "hands a publisher a non-cluster Time attribute as the caller set it" do
