@@ -1,4 +1,4 @@
-## [1.5.0] - Unreleased
+## [1.5.0] - 2026-12-11
 
 Adds switchback experiments on top of 1.4.0, without breaking it: every 1.4.0 class, method signature, return value, error and behaviour is kept, and experiments that are not switchbacks are assigned, exposed and published as in 1.4.0. Only the timestamps, two unit-hashing cases and the `X-Application-Version` header change, as each Fixed entry says.
 
