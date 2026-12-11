@@ -998,17 +998,28 @@ module ContextSwitchbackReviewSpec
     end
 
     it "preserves a per-instance custom JSON value in a non-cluster attribute" do
-      raw = { "kind" => "raw" }
-      raw.define_singleton_method(:to_json) { |*| '{"kind":"sanitized"}' }
+      raw = Class.new(Hash) do
+        attr_accessor :timestamp
+        define_method(:to_json) { |*| '{"kind":"sanitized"}' }
+      end.new({ "kind" => "raw" })
+      raw.timestamp = 42
+      nested = Class.new(Hash) do
+        attr_accessor :timestamp
+        define_method(:to_json) { |*| '{"nested":"sanitized"}' }
+      end.new({ "nested" => "raw" })
+      nested.timestamp = 43
       bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
       context.set_attribute("city", +"Lisboa")
       context.set_attribute("meta", raw)
+      context.set_attribute("nested_meta", [nested])
       context.treatment("exp_sb")
       context.track("goal")
       context.publish
       expect(bodies[0]["attributes"].find { |a| a["name"] == "meta" }["value"]).to eq("kind" => "sanitized")
+      expect(raw.timestamp).to eq(42)
+      expect(nested.timestamp).to eq(43)
     end
 
     it "isolates installed switchback keys on a goal-only publish" do
@@ -1023,14 +1034,16 @@ module ContextSwitchbackReviewSpec
         row.value.keys.first.replace("town") if event.goals && row&.value&.keys&.first && !row.value.keys.first.frozen?
         result
       end
-      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
-                               attributes: { "region" => region }, publisher: publisher)
+      second = switchback(2, "exp_other", "other/city")
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" }), second],
+                               attributes: { "region" => region, "other" => { "city" => +"Lisboa" } }, publisher: publisher)
       context.track("goal")
       context.publish
       expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq("city" => "Lisboa")
       expect(key.to_s).to eq("city")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
-      expect(context.pending_count).to eq(1)
+      expect(context.treatment("exp_other")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
+      expect(context.pending_count).to eq(2)
     end
 
     it "propagates a caller Timeout from a raised split publish failure logger" do
