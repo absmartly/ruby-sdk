@@ -1302,6 +1302,62 @@ module ContextSwitchbackReviewSpec
       end
     end
 
+    # An installed root's copy keeps fields its keys' own comparison keeps apart, and a hook from a module
+    # the value was extended with: both through a real Client on a goal-only close.
+    it "keeps distinct custom-JSON fields whose keys share their own text" do
+      key_class = Class.new(String) do
+        attr_accessor :wire
+
+        define_method(:to_s) { wire }
+        define_method(:hash) { wire.hash }
+        define_method(:eql?) { |other| other.respond_to?(:wire) && other.wire == wire }
+      end
+      city = key_class.new("internal")
+      city.wire = "city"
+      town = key_class.new("internal")
+      town.wire = "town"
+      region = { city => +"Lisboa", town => +"Faro" }
+      region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
+      expect(region.to_json).to eq('{"city":"Lisboa","town":"Faro"}')
+      puts = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: configured_client_publisher(DefaultContextEventSerializer.new, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      context.track("goal")
+      context.close
+      sent = JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
+      expect(sent).to eq("city" => "Lisboa", "town" => "Faro")
+      expect(context.closed?).to be(true)
+    end
+
+    it "keeps an installed root's to_json from a module it was extended with" do
+      region = { "city" => +"raw" }
+      region.extend(Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } })
+      puts = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: configured_client_publisher(DefaultContextEventSerializer.new, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      context.track("goal")
+      context.close
+      sent = JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
+      expect(sent).to eq("city" => "Lisboa")
+      expect(context.closed?).to be(true)
+    end
+
+    # The class it reports includes the module, so only Object's own class tells the hook is per object.
+    it "detects an extended to_json on an installed root whose class overrides class" do
+      hook = Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } }
+      claimed = Class.new(Hash) { include hook }
+      region = Class.new(Hash) { define_method(:class) { claimed } }.new
+      region["city"] = +"raw"
+      region.extend(hook)
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      expect(copy).not_to equal(region)
+      expect(copy.to_json).to eq('{"city":"Lisboa"}')
+    end
+
     # A response whose capability lookup raises, or is cut off by a caller deadline, is unclassified:
     # close keeps its events queued, and a retry sends them.
     [["raises", false], ["is interrupted by a caller deadline", true]].each do |label, deadline|

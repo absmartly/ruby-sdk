@@ -901,8 +901,9 @@ class Context
       checked = exposures.flat_map do |exposure|
         switchback_exposures[exposure]&.switchback_entry&.switchback&.source_roots&.to_a || []
       end.to_set
-      attributes = publish_attributes(@attributes, checked, switchback_source_roots)
-      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
+      installed = switchback_source_roots
+      attributes = publish_attributes(@attributes, checked, installed)
+      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes, installed)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       # [request, its queued events], the events captured before the publisher
       # sees (and may change) the request.
@@ -1176,7 +1177,7 @@ class Context
 
     # exposure => [units, attributes] for each switchback exposure that the
     # batch body would credit to another unit or cluster, or nil.
-    def separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
+    def separate_switchback_exposures(exposures, switchback_exposures, units, attributes, installed)
       batch_units = units.transform_keys(&:to_s)
       separate = nil
       # No assignment lock: this reads only what a slot fixed before it was
@@ -1192,7 +1193,7 @@ class Context
         # nil when the served cluster can't be rebuilt either (a value the
         # SDK could not copy and the caller changed afterwards): the exposure
         # is then never sent, rather than sent with a cluster known to be wrong.
-        (separate ||= {}.compare_by_identity)[exposure] = served_payload(assignment, exposure.exposed_at)
+        (separate ||= {}.compare_by_identity)[exposure] = served_payload(assignment, exposure.exposed_at, installed)
       end
       separate
     end
@@ -1203,10 +1204,10 @@ class Context
     # still select) is sent as checked. Should a clock rewind leave the
     # attributes the read selected after exposedAt, those are sent stamped at
     # exposedAt instead.
-    def served_payload(assignment, exposed_at)
+    def served_payload(assignment, exposed_at, installed)
       units = assignment.serving_units
       read = publish_attributes(assignment.serving_attributes, assignment.switchback_entry.switchback.source_roots,
-                                switchback_source_roots)
+                                installed)
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
@@ -2329,8 +2330,9 @@ class Context
       return copies[value] if copies.key?(value)
       return value if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH
 
-      # dup drops singleton methods; a value with its own singleton to_json is
-      # cloned instead, so the copy writes what the caller's object writes.
+      # dup drops singleton methods and extended modules; a value with its own
+      # to_json from either is cloned, so the copy writes what the caller's
+      # object writes.
       copy = singleton_wire_hook?(value) ? value.clone(freeze: false) : value.dup
       return value if copy.equal?(value) || copy.frozen?
 
@@ -2343,8 +2345,8 @@ class Context
         # String subclass, or of an identity-compared Hash). An installed
         # root's are replaced: by their wire text, or, when its own to_json
         # decides what it writes (and may read them by their text), by keys
-        # with their own text that write their wire text. Any other attribute keeps the caller's, so its serializer
-        # finds them as set.
+        # with their own text that write their wire text. Any other attribute
+        # keeps the caller's, so its serializer finds them as set.
         copy_hash_keys(copy, own_text: own_wire_hook?(value)) if keys
       end
       copy
@@ -2422,11 +2424,11 @@ class Context
       end
     end
 
-    OBJECT_SINGLETON_METHODS = Object.instance_method(:singleton_methods)
-    private_constant :OBJECT_SINGLETON_METHODS
-
+    # A to_json defined on value itself: a singleton method or one from a
+    # module it was extended with, both of which dup drops.
     def singleton_wire_hook?(value)
-      OBJECT_SINGLETON_METHODS.bind_call(value, false).include?(:to_json)
+      owner = own_method_owner(value, :to_json)
+      !OBJECT_CLASS.bind_call(value).ancestors.include?(owner)
     end
 
     def own_method_owner(object, name)
@@ -2453,6 +2455,14 @@ class Context
 
       def to_s
         @wire
+      end
+
+      # Each copied key stands for one entry the caller's Hash already kept
+      # apart (under its keys' own comparison), so copies never merge with
+      # each other; a lookup by plain text still finds them, as String#eql?
+      # is what that lookup calls.
+      def eql?(other)
+        equal?(other)
       end
     end
     private_constant :OwnTextKey
