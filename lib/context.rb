@@ -2413,8 +2413,16 @@ class Context
     MODULE_INSTANCE_METHOD = Module.instance_method(:instance_method)
     MODULE_METHOD_DEFINED = Module.instance_method(:method_defined?)
     MODULE_PRIVATE_METHOD_DEFINED = Module.instance_method(:private_method_defined?)
+    OBJECT_CLONE = Object.instance_method(:clone)
+    OBJECT_FREEZE = Object.instance_method(:freeze)
+    OBJECT_DEFINE_SINGLETON_METHOD = Object.instance_method(:define_singleton_method)
+    OBJECT_INSTANCE_VARIABLES = Object.instance_method(:instance_variables)
+    OBJECT_INSTANCE_VARIABLE_GET = Object.instance_method(:instance_variable_get)
+    OBJECT_INSTANCE_VARIABLE_SET = Object.instance_method(:instance_variable_set)
     private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S, :MODULE_INSTANCE_METHOD,
-                     :MODULE_METHOD_DEFINED, :MODULE_PRIVATE_METHOD_DEFINED
+                     :MODULE_METHOD_DEFINED, :MODULE_PRIVATE_METHOD_DEFINED, :OBJECT_CLONE, :OBJECT_FREEZE,
+                     :OBJECT_DEFINE_SINGLETON_METHOD, :OBJECT_INSTANCE_VARIABLES, :OBJECT_INSTANCE_VARIABLE_GET,
+                     :OBJECT_INSTANCE_VARIABLE_SET
 
     # Whether value's own to_json (its class's or a singleton one) decides what
     # it writes, rather than String's, Array's or Hash's.
@@ -2428,9 +2436,10 @@ class Context
       end
     end
 
-    # Whether value's effective to_json is not the one its class defines: a
-    # singleton method, or a module extended or prepended on this object
-    # (one its class also includes included), all of which dup drops.
+    # Whether value's effective to_json chain is not the one its class
+    # defines: a singleton method, or a module extended or prepended on this
+    # object (even one its class also includes, which super then runs twice),
+    # all of which dup drops.
     def singleton_wire_hook?(value)
       klass = OBJECT_CLASS.bind_call(value)
       # A class that doesn't define to_json (undefined it): any to_json the
@@ -2439,7 +2448,15 @@ class Context
         return true
       end
 
-      !own_method_owner(value, :to_json).equal?(MODULE_INSTANCE_METHOD.bind_call(klass, :to_json).owner)
+      own = OBJECT_METHOD.bind_call(value, :to_json)
+      defined = MODULE_INSTANCE_METHOD.bind_call(klass, :to_json)
+      while own && defined
+        return true unless own.owner.equal?(defined.owner)
+
+        own = own.super_method
+        defined = defined.super_method
+      end
+      !own.nil? || !defined.nil?
     end
 
     def own_method_owner(object, name)
@@ -2453,60 +2470,30 @@ class Context
         !own_method_owner(key, :to_s).equal?(STRING_TO_S.owner)
     end
 
-    # A copied key of a custom-JSON root: the key's own text, so its serializer
-    # still finds it by that text, and its to_s is the wire text the
-    # original's to_s returned, so a serializer writing key.to_s writes the
-    # same field.
-    class OwnTextKey < String
-      STRING_EQL = String.instance_method(:eql?)
-
-      def initialize(text, wire, plain_eql)
-        super(text)
-        @wire = wire
-        @plain_eql = plain_eql
-        freeze
-      end
-
-      def to_s
-        @wire
-      end
-
-      # Compared as the caller's key compared: against another copy by both
-      # texts, so keys kept apart by wire name stay apart; against a plain
-      # String of its own text by the verdict the caller's key gave one when
-      # copied, so a lookup or filter by text finds it exactly when it found
-      # the original.
-      def eql?(other)
-        return false unless STRING_EQL.bind_call(self, other)
-        return STRING_EQL.bind_call(wire, other.wire) if OBJECT_IS_A.bind_call(other, OwnTextKey)
-
-        @plain_eql
-      end
-
-      protected
-        attr_reader :wire
-    end
-    private_constant :OwnTextKey
-
+    # A copied key of a custom-JSON root: a frozen clone of the caller's key,
+    # so its serializer finds, compares and filters it exactly as it did the
+    # original (by the key class's own hash and eql?, which may keep keys of
+    # the same text apart, or raise), with copies of its mutable String,
+    # Array and Hash instance variables, and with to_s pinned to the wire
+    # text the original's to_s returned, so a serializer writing key.to_s
+    # writes the same field.
     def own_text_key(key)
       wire = key.to_s
       return COPY_FAILED unless OBJECT_IS_A.bind_call(wire, String)
 
-      OwnTextKey.new(String.new(key), String.new(wire).freeze, plain_text_eql?(key))
+      wire = String.new(wire).freeze
+      copy = OBJECT_CLONE.bind_call(key, freeze: false)
+      OBJECT_INSTANCE_VARIABLES.bind_call(copy).each do |name|
+        state = OBJECT_INSTANCE_VARIABLE_GET.bind_call(copy, name)
+        OBJECT_INSTANCE_VARIABLE_SET.bind_call(copy, name, copy_attribute_value(state, keys: false))
+      end
+      OBJECT_DEFINE_SINGLETON_METHOD.bind_call(copy, :to_s) { wire }
+      OBJECT_FREEZE.bind_call(copy)
     rescue Timeout::Error
       raise
     rescue StandardError
-      COPY_FAILED
-    end
-
-    # Whether the caller's key took a plain String of its own text as equal;
-    # one whose eql? raises is taken to, as String's does.
-    def plain_text_eql?(key)
-      key.eql?(String.new(key)) ? true : false
-    rescue Timeout::Error
-      raise
-    rescue StandardError
-      true
+      # A key that can't be cloned still writes its field.
+      wire_text_key(key)
     end
 
     def wire_text_key(key)

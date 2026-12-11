@@ -1420,18 +1420,90 @@ module ContextSwitchbackReviewSpec
       expect(copy.to_json).to eq('{"city":"Lisboa"}')
     end
 
-    it "finds a copied key by plain text when the caller's key's eql? raises" do
+    # The copied key compares as the caller's: a comparison with a plain String that raises still
+    # raises, so a serializer recovering from it writes what it wrote for the caller's object.
+    it "keeps a custom-JSON root's serializer recovery when its key's comparison raises" do
       key = Class.new(String) do
-        define_method(:to_s) { "city" }
-        define_method(:eql?) { |_other| raise "no eql?" }
-      end.new("internal")
+        define_method(:eql?) { |other| other.instance_of?(String) ? raise(ArgumentError, "incomparable") : super(other) }
+      end.new("city")
+      region = { key => +"Lisboa" }
+      region.define_singleton_method(:to_json) do |*args|
+        (keys & ["city"]).empty? ? {}.to_json(*args) : { "city" => "matched" }.to_json(*args)
+      rescue ArgumentError
+        { "city" => "fallback" }.to_json(*args)
+      end
+      expect(region.to_json).to eq('{"city":"fallback"}')
+      expect(send_goal_only_region(region)).to eq("city" => "fallback")
+    end
+
+    # Two keys of the same text that their class keeps apart (here by a tag) stay two entries.
+    it "keeps custom-JSON entries whose keys share both texts but compare apart" do
+      key_class = Class.new(String) do
+        attr_accessor :tag
+
+        define_method(:hash) { tag.hash }
+        define_method(:eql?) { |other| other.respond_to?(:tag) && other.tag == tag }
+      end
+      primary = key_class.new("city")
+      primary.tag = +"primary"
+      fallback = key_class.new("city")
+      fallback.tag = +"fallback"
+      region = { primary => +"Lisboa", fallback => +"Faro" }
+      region.define_singleton_method(:to_json) do |*args|
+        first, *rest = values
+        { "city" => first, "fallbacks" => rest }.to_json(*args)
+      end
+      expect(region.to_json).to eq('{"city":"Lisboa","fallbacks":["Faro"]}')
+      expect(send_goal_only_region(region)).to eq("city" => "Lisboa", "fallbacks" => ["Faro"])
+    end
+
+    # A module the class includes and the object also prepends runs twice through super.
+    it "keeps an object's to_json chain when it prepends a module its class includes" do
+      decorator = Module.new do
+        define_method(:to_json) { |*args| JSON.parse(super(*args)).transform_values { |v| "#{v}!" }.to_json }
+      end
+      region = Class.new(Hash) { include decorator }.new
+      region["city"] = +"Lisboa"
+      region.singleton_class.prepend(decorator)
+      expect(region.to_json).to eq('{"city":"Lisboa!!"}')
+      expect(send_goal_only_region(region)).to eq("city" => "Lisboa!!")
+    end
+
+    # The copied key has its own copy of the key's mutable state, so a later edit to the caller's key
+    # can't change what the copy writes; a key that can't be cloned still writes its field.
+    it "gives a custom-JSON root's copied key its own state" do
+      key = Class.new(String) do
+        attr_reader :tag
+
+        define_method(:initialize) { |text, tag| super(text) && (@tag = tag) }
+      end.new("city", +"primary")
+      region = { key => +"Lisboa" }
+      region.define_singleton_method(:to_json) { |*args| transform_keys(&:tag).to_json(*args) }
+      copy = context_for_copy.send(:copy_attribute_value, region)
+      key.tag.replace("other")
+      expect(copy.to_json).to eq('{"primary":"Lisboa"}')
+    end
+
+    it "keeps a custom-JSON root's field when its key can't be cloned" do
+      key = Class.new(String) { define_method(:initialize_clone) { |*| raise "no clone" } }.new("city")
       region = { key => +"Lisboa" }
       region.define_singleton_method(:to_json) { |*args| transform_keys(&:to_s).to_json(*args) }
-      expect(region["internal"]).to eq("Lisboa")
       copy = context_for_copy.send(:copy_attribute_value, region)
-      expect(copy["internal"]).to eq("Lisboa")
-      # Array#& asks the copied key's own eql? about the plain String.
-      expect(copy.keys & ["internal"]).to eq(["internal"])
+      expect(copy).not_to equal(region)
+      expect(copy.to_json).to eq('{"city":"Lisboa"}')
+    end
+
+    # A goal-only close through a real Client, returning the region value it sent.
+    def send_goal_only_region(region)
+      puts = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: configured_client_publisher(DefaultContextEventSerializer.new, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      context.track("goal")
+      context.close
+      expect(context.closed?).to be(true)
+      JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
     end
 
     it "copies an installed root whose class undefines to_json but which has its own" do
