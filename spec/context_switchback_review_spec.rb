@@ -763,13 +763,20 @@ module ContextSwitchbackReviewSpec
       expect(region.keys.map(&:to_s)).to eq(%w[city unrelated unrelated])
     end
 
-    it "copies a key's JSON text without freezing or sharing the key's own to_s" do
-      text = +"zone"
-      key = Class.new(String) { define_method(:to_s) { text } }.new("other")
-      copy = context_for_copy.send(:copy_attribute_value, { key => 1 })
-      expect(text.frozen?).to be(false)
-      expect(copy.keys[0].to_s).to eq("zone")
-      expect(copy.keys[0].to_s.equal?(text)).to be(false)
+    # The same for a custom-JSON root's copied key, which also keeps its own text.
+    [["a plain Hash", false], ["a custom-JSON Hash", true]].each do |label, custom|
+      it "copies a key's JSON text without freezing or sharing the key's own to_s (#{label})" do
+        text = +"zone"
+        key = Class.new(String) { define_method(:to_s) { text } }.new("other")
+        original = { key => 1 }
+        original.define_singleton_method(:to_json) { |*| transform_keys(&:to_s).to_json } if custom
+        copy = context_for_copy.send(:copy_attribute_value, original)
+        expect(text.frozen?).to be(false)
+        expect(copy.keys[0].to_s).to eq("zone")
+        expect(copy.keys[0].to_s.equal?(text)).to be(false)
+        text.replace("town")
+        expect(copy.to_json).to eq('{"zone":1}')
+      end
     end
 
     it "keeps the class, default and comparison mode of a copied Hash" do
