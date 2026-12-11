@@ -1202,9 +1202,11 @@ module ContextSwitchbackReviewSpec
         region.define_singleton_method(:to_json) { |*| writer.call(self) } if singleton
         region[key] = +"Lisboa"
         publisher = json_publisher([])
+        copied_frozen = nil
         allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
           result = original.call(c, event)
           row = event.attributes.find { |a| a.name.to_s == "region" }
+          copied_frozen = row.value.keys.all?(&:frozen?) if event.goals
           row.value.each_key { |k| k.replace("town") if k == "city" && !k.frozen? } if event.goals
           result
         end
@@ -1214,9 +1216,36 @@ module ContextSwitchbackReviewSpec
         context.set_attribute("region", region)
         context.track("goal")
         context.publish
+        expect(copied_frozen).to be(true)
         expect(key).to eq("city")
         expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
         expect(context.pending_count).to eq(1)
+      end
+    end
+
+    # A custom-JSON installed root whose serializer writes key.to_s publishes the same field as the
+    # original, in a goal-only request and in a split request that doesn't check it.
+    [["goal-only", false], ["split, installed but unchecked", true]].each do |label, split|
+      it "keeps a custom-JSON installed root's key.to_s fields (#{label})" do
+        key = Class.new(String) { define_method(:to_s) { "city" } }.new("internal")
+        region = {}
+        region.define_singleton_method(:to_json) { |*| transform_keys(&:to_s).to_json }
+        region[key] = +"Lisboa"
+        expect(region.to_json).to eq('{"city":"Lisboa"}')
+        raw_bodies = []
+        context = create_context([switchback, switchback(2, "exp_region", "region/city")], attributes: {},
+                                 publisher: json_publisher([], raw_bodies))
+        clock.now = ANCHOR + 10
+        context.set_attribute("city", +"Lisboa")
+        context.set_attribute("region", region)
+        if split
+          context.treatment("exp_sb")
+          context.set_attribute("city", +"Faro")
+        end
+        context.track("goal")
+        context.publish
+        expect(raw_bodies.length).to eq(split ? 2 : 1)
+        raw_bodies.each { |body| expect(body).to include('"name":"region","value":{"city":"Lisboa"}') }
       end
     end
 

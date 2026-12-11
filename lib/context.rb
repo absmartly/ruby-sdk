@@ -2342,8 +2342,8 @@ class Context
         # clone shares mutable keys a Hash doesn't copy itself (those of a
         # String subclass, or of an identity-compared Hash). An installed
         # root's are replaced: by their wire text, or, when its own to_json
-        # decides what it writes (and may read them by their text), by their
-        # own text. Any other attribute keeps the caller's, so its serializer
+        # decides what it writes (and may read them by their text), by keys
+        # with their own text that write their wire text. Any other attribute keeps the caller's, so its serializer
         # finds them as set.
         copy_hash_keys(copy, own_text: own_wire_hook?(value)) if keys
       end
@@ -2383,7 +2383,7 @@ class Context
       fresh = HASH_CLEAR.bind_call(HASH_REPLACE.bind_call({}, hash))
       HASH_EACH_PAIR.bind_call(hash) do |key, item|
         copied = if !changing_string_key?(key) then key
-        elsif own_text then String.new(key).freeze
+        elsif own_text then own_text_key(key)
         else wire_text_key(key)
         end
         next if copied.equal?(COPY_FAILED)
@@ -2438,6 +2438,34 @@ class Context
 
       !OBJECT_FROZEN.bind_call(key) || !OBJECT_CLASS.bind_call(key).equal?(String) ||
         !own_method_owner(key, :to_s).equal?(STRING_TO_S.owner)
+    end
+
+    # A copied key of a custom-JSON root: the key's own text, so its serializer
+    # still finds it by that text, and its to_s is the wire text the
+    # original's to_s returned, so a serializer writing key.to_s writes the
+    # same field.
+    class OwnTextKey < String
+      def initialize(text, wire)
+        super(text)
+        @wire = wire
+        freeze
+      end
+
+      def to_s
+        @wire
+      end
+    end
+    private_constant :OwnTextKey
+
+    def own_text_key(key)
+      wire = key.to_s
+      return COPY_FAILED unless OBJECT_IS_A.bind_call(wire, String)
+
+      OwnTextKey.new(String.new(key), String.new(wire).freeze)
+    rescue Timeout::Error
+      raise
+    rescue StandardError
+      COPY_FAILED
     end
 
     def wire_text_key(key)
