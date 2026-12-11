@@ -1358,6 +1358,50 @@ module ContextSwitchbackReviewSpec
       expect(copy.to_json).to eq('{"city":"Lisboa"}')
     end
 
+    # A copied custom-JSON root's keys compare by value: a serializer looking a key up by an equal copy, or
+    # filtering by plain text, still finds it.
+    [
+      ["looks keys up by an equal copy", ->(h) { h.keys.to_h { |key| [key.to_s, h.fetch(key.dup, nil)] } }],
+      ["filters keys by plain text", ->(h) { h.slice(*(h.keys & ["city"])).transform_keys(&:to_s) }]
+    ].each do |label, writer|
+      it "keeps a custom-JSON root's field when its serializer #{label}" do
+        region = { Class.new(String).new("city") => +"Lisboa" }
+        region.define_singleton_method(:to_json) { |*args| writer.call(self).to_json(*args) }
+        expect(region.to_json).to eq('{"city":"Lisboa"}')
+        puts = []
+        context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                                 attributes: {}, publisher: configured_client_publisher(DefaultContextEventSerializer.new, puts))
+        clock.now = ANCHOR + 10
+        context.set_attribute("region", region)
+        context.track("goal")
+        context.close
+        sent = JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
+        expect(sent).to eq("city" => "Lisboa")
+        expect(context.closed?).to be(true)
+      end
+    end
+
+    it "keeps an object's prepended to_json when its class also includes that module" do
+      hook = Module.new { define_method(:to_json) { |*args| { "city" => "Lisboa" }.to_json(*args) } }
+      region = Class.new(Hash) do
+        include hook
+        define_method(:to_json) { |*args| { "city" => "Faro" }.to_json(*args) }
+      end.new
+      region["city"] = +"raw"
+      region.singleton_class.prepend(hook)
+      expect(region.to_json).to eq('{"city":"Lisboa"}')
+      puts = []
+      context = create_context([switchback(path: nil, switchbackClusters: { UNIT_TYPE => "region/city" })],
+                               attributes: {}, publisher: configured_client_publisher(DefaultContextEventSerializer.new, puts))
+      clock.now = ANCHOR + 10
+      context.set_attribute("region", region)
+      context.track("goal")
+      context.close
+      sent = JSON.parse(puts.last)["attributes"].find { |a| a["name"] == "region" }["value"]
+      expect(sent).to eq("city" => "Lisboa")
+      expect(context.closed?).to be(true)
+    end
+
     # A response whose capability lookup raises, or is cut off by a caller deadline, is unclassified:
     # close keeps its events queued, and a retry sends them.
     [["raises", false], ["is interrupted by a caller deadline", true]].each do |label, deadline|

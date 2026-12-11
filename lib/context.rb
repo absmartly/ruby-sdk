@@ -2410,7 +2410,8 @@ class Context
     OBJECT_CLASS = Object.instance_method(:class)
     OBJECT_METHOD = Object.instance_method(:method)
     STRING_TO_S = String.instance_method(:to_s)
-    private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S
+    MODULE_INSTANCE_METHOD = Module.instance_method(:instance_method)
+    private_constant :COPY_FAILED, :OBJECT_IS_A, :OBJECT_FROZEN, :OBJECT_CLASS, :OBJECT_METHOD, :STRING_TO_S, :MODULE_INSTANCE_METHOD
 
     # Whether value's own to_json (its class's or a singleton one) decides what
     # it writes, rather than String's, Array's or Hash's.
@@ -2424,11 +2425,12 @@ class Context
       end
     end
 
-    # A to_json defined on value itself: a singleton method or one from a
-    # module it was extended with, both of which dup drops.
+    # Whether value's effective to_json is not the one its class defines: a
+    # singleton method, or a module extended or prepended on this object
+    # (one its class also includes included), all of which dup drops.
     def singleton_wire_hook?(value)
-      owner = own_method_owner(value, :to_json)
-      !OBJECT_CLASS.bind_call(value).ancestors.include?(owner)
+      class_owner = MODULE_INSTANCE_METHOD.bind_call(OBJECT_CLASS.bind_call(value), :to_json).owner
+      !own_method_owner(value, :to_json).equal?(class_owner)
     end
 
     def own_method_owner(object, name)
@@ -2447,6 +2449,9 @@ class Context
     # original's to_s returned, so a serializer writing key.to_s writes the
     # same field.
     class OwnTextKey < String
+      STRING_EQL = String.instance_method(:eql?)
+      STRING_HASH = String.instance_method(:hash)
+
       def initialize(text, wire)
         super(text)
         @wire = wire
@@ -2457,13 +2462,21 @@ class Context
         @wire
       end
 
-      # Each copied key stands for one entry the caller's Hash already kept
-      # apart (under its keys' own comparison), so copies never merge with
-      # each other; a lookup by plain text still finds them, as String#eql?
-      # is what that lookup calls.
+      # Compared by value, as the caller's keys were, but by both texts: an
+      # equal String (or a dup) finds the key, and keys whose own comparison
+      # kept them apart by wire name stay apart.
       def eql?(other)
-        equal?(other)
+        return false unless STRING_EQL.bind_call(self, other)
+
+        !OBJECT_IS_A.bind_call(other, OwnTextKey) || STRING_EQL.bind_call(wire, other.wire)
       end
+
+      def hash
+        STRING_HASH.bind_call(self)
+      end
+
+      protected
+        attr_reader :wire
     end
     private_constant :OwnTextKey
 
