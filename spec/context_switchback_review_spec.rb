@@ -998,9 +998,8 @@ module ContextSwitchbackReviewSpec
     end
 
     it "preserves a per-instance custom JSON value in a non-cluster attribute" do
-      raw = Class.new(Hash) do
-        define_method(:to_json) { |*| '{"kind":"sanitized"}' }
-      end.new({ "kind" => "raw" })
+      raw = { "kind" => "raw" }
+      raw.define_singleton_method(:to_json) { |*| '{"kind":"sanitized"}' }
       bodies = []
       context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
       clock.now = ANCHOR + 10
@@ -1016,7 +1015,8 @@ module ContextSwitchbackReviewSpec
       wire = +"city"
       key = Class.new(String) { define_method(:to_s) { wire } }.new("city")
       region = { key => +"Lisboa" }
-      publisher = json_publisher([])
+      bodies = []
+      publisher = json_publisher(bodies)
       allow(publisher).to receive(:publish).and_wrap_original do |original, c, event|
         result = original.call(c, event)
         row = event.attributes.find { |a| a.name == "region" }
@@ -1027,6 +1027,7 @@ module ContextSwitchbackReviewSpec
                                attributes: { "region" => region }, publisher: publisher)
       context.track("goal")
       context.publish
+      expect(bodies[0]["attributes"].find { |a| a["name"] == "region" }["value"]).to eq("city" => "Lisboa")
       expect(key.to_s).to eq("city")
       expect(context.treatment("exp_sb")).to eq(draw("Lisboa", 0, SEED_HI, SEED_LO, 2))
       expect(context.pending_count).to eq(1)

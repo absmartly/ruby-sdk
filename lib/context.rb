@@ -738,7 +738,7 @@ class Context
             # With switchbacks served, the request gets its own attribute rows,
             # so a publisher editing them can't change a later period's
             # cluster; without, the rows are passed as in 1.4.0.
-            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes, switchback_source_roots)
+            attributes = @switchbacks.nil? ? @attributes : publish_attributes(@attributes, switchback_source_roots, false)
             event = publish_event(now_millis, @units, attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
@@ -898,9 +898,7 @@ class Context
       # cluster-source values are copied, so the request carries the values
       # that were checked even if the caller changes them in place.
       units = @units.dup
-      roots = exposures.flat_map do |exposure|
-        switchback_exposures[exposure]&.switchback_entry&.switchback&.source_roots&.to_a || []
-      end.to_set
+      roots = switchback_source_roots
       attributes = publish_attributes(@attributes, roots)
       separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
@@ -1018,12 +1016,12 @@ class Context
     # with the context. Copy before checking attribution, not after dispatch.
     # Materialize custom JSON at the same nesting depth the request serializer
     # uses, before checking attribution and before any publisher callback.
-    def publish_attributes(attributes, roots = nil)
+    def publish_attributes(attributes, roots = nil, render = true)
       attributes.map do |attribute|
         name = copy_attribute_name(attribute.name)
         name = materialize_wire_field(name, :name, name) if roots && name.is_a?(String) && custom_wire_value?(name)
         value = if roots&.include?(cluster_name(name))
-          snapshot_value(attribute.value)
+          render ? snapshot_value(attribute.value) : copy_attribute_value(attribute.value)
         else
           copy_attribute_value(attribute.value, keys: false)
         end
@@ -1255,10 +1253,20 @@ class Context
     def publish_failed?(result, inspection = nil)
       return true if result.is_a?(Exception)
 
-      exception = (inspection.nil? || (inspection[0] = true)) && result.exception if result.respond_to?(:exception)
+      if inspection
+        inspection[0] = true if result.respond_to?(:exception)
+        exception = result.exception if result.respond_to?(:exception)
+      else
+        exception = result.exception if result.respond_to?(:exception)
+      end
       return [exception] if exception
 
-      result.respond_to?(:success?) && (inspection.nil? || (inspection[0] = true)) && !result.success?
+      if inspection
+        inspection[0] = true if result.respond_to?(:success?)
+        result.respond_to?(:success?) && !result.success?
+      else
+        result.respond_to?(:success?) && !result.success?
+      end
     end
 
     def raise_publish_failure(failure)
@@ -2312,7 +2320,11 @@ class Context
       return copies[value] if copies.key?(value)
       return value if depth > Absmartly::Switchback::AttributePath::MAX_DEPTH
 
-      copy = value.dup
+      copy = if keys && value.is_a?(Hash) && custom_wire_value?(value)
+        value.clone(freeze: false)
+      else
+        value.dup
+      end
       return value if copy.equal?(value) || copy.frozen?
 
       copies[value] = copy
