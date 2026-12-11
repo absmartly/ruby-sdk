@@ -1009,7 +1009,14 @@ module ContextSwitchbackReviewSpec
       end.new({ "nested" => "raw" })
       nested.timestamp = 43
       bodies = []
-      context = create_context([switchback], attributes: {}, publisher: json_publisher(bodies))
+      seen = []
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        seen << [event.attributes.find { |a| a.name == "meta" }.value,
+                 event.attributes.find { |a| a.name == "nested_meta" }.value.first]
+        OpenStruct.new(success?: true)
+      end
+      context = create_context([switchback], attributes: {}, publisher: publisher)
       clock.now = ANCHOR + 10
       context.set_attribute("city", +"Lisboa")
       context.set_attribute("meta", raw)
@@ -1017,9 +1024,11 @@ module ContextSwitchbackReviewSpec
       context.treatment("exp_sb")
       context.track("goal")
       context.publish
-      expect(bodies[0]["attributes"].find { |a| a["name"] == "meta" }["value"]).to eq("kind" => "sanitized")
-      expect(raw.timestamp).to eq(42)
-      expect(nested.timestamp).to eq(43)
+      expect(seen.length).to eq(1)
+      expect(seen[0][0]).to equal(raw)
+      expect(seen[0][1]).to equal(nested)
+      expect(seen[0][0].timestamp).to eq(42)
+      expect(seen[0][1].timestamp).to eq(43)
     end
 
     it "isolates installed switchback keys on a goal-only publish" do
