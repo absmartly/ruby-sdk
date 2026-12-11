@@ -2912,6 +2912,81 @@ module ContextSwitchbackReviewSpec
       expect(context.send(:attributes).map { |a| a.name.to_s }).to eq(%w[tier city city])
     end
 
+    # An ordinary publish hands the publisher the context's own rows (as 1.4.0 did); one that removes a
+    # row there doesn't change which rows an earlier read saw, so its later exposure is still sent with
+    # the served cluster.
+    it "keeps an earlier read's rows when a publisher removes rows from an ordinary publish" do
+      bodies = []
+      errors = []
+      shift_next = false
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        bodies << JSON.parse(DefaultContextEventSerializer.new.serialize(event))
+        if shift_next && event.exposures.nil?
+          shift_next = false
+          event.attributes.shift
+        end
+        OpenStruct.new(success?: true)
+      end
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |type, data| errors << data if type == ContextEventLogger::EVENT_TYPE::ERROR }
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, provider: provider,
+                                                     publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("other", "x")
+      context.set_attribute("city", "Lisboa")
+      context.treatment("exp_sb")
+      context.publish
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      shift_next = true
+      context.publish
+      expect(shift_next).to be(false)
+      context.set_custom_assignment("exp_sb", 1)
+      expect(context.treatment("exp_sb")).to eq(1)
+      context.publish
+      expect(credited_clusters(bodies)).to eq(%w[Lisboa Lisboa])
+      expect(errors).to be_empty
+      expect(context.pending_count).to eq(0)
+    end
+
+    # Without the last row the read saw, the rows it saw can't be told from later ones in its millisecond:
+    # the exposure is dropped and logged, never sent with another cluster.
+    it "drops an earlier read's exposure when a publisher removes the read's last row" do
+      bodies = []
+      errors = []
+      shift_next = false
+      publisher = Object.new
+      publisher.define_singleton_method(:publish) do |_c, event|
+        bodies << JSON.parse(DefaultContextEventSerializer.new.serialize(event))
+        if shift_next && event.exposures.nil?
+          shift_next = false
+          event.attributes.delete_at(1)
+        end
+        OpenStruct.new(success?: true)
+      end
+      logger = Object.new
+      logger.define_singleton_method(:handle_event) { |type, data| errors << data if type == ContextEventLogger::EVENT_TYPE::ERROR }
+      context = build_context(data_of([switchback]), units: { UNIT_TYPE => UID }, provider: provider,
+                                                     publisher: publisher, logger: logger)
+      clock.now = ANCHOR + 10
+      context.set_attribute("city", "Lisboa")
+      context.set_attribute("other", "x")
+      context.treatment("exp_sb")
+      context.publish
+      context.set_attribute("city", "Faro")
+      context.track("goal")
+      shift_next = true
+      context.publish
+      expect(shift_next).to be(false)
+      context.set_custom_assignment("exp_sb", 1)
+      expect(context.treatment("exp_sb")).to eq(1)
+      context.publish
+      expect(credited_clusters(bodies)).to eq(%w[Lisboa])
+      expect(errors).to eq(["Switchback exposure exp_sb dropped: its served cluster can't be published"])
+      expect(context.pending_count).to eq(0)
+    end
+
     # Queued exposures of a long-running context keep how much of the attribute history their read saw,
     # not a list of it each: the retained array slots grow with the history, not its square.
     it "does not retain an attribute list per queued period" do

@@ -1022,21 +1022,22 @@ class Context
 
         # nil when the served cluster can't be rebuilt either (an attribute
         # value the caller changed in place after the read, which is
-        # unsupported): the exposure is then never sent, rather than sent with
-        # a cluster known to be wrong.
+        # unsupported, or the read's last row removed from the history by a
+        # publisher): the exposure is then never sent, rather than sent with a
+        # cluster known to be wrong.
         (separate ||= {}.compare_by_identity)[exposure] = served_payload(assignment, exposure.exposed_at)
       end
       separate
     end
 
-    # The units and the attribute rows set by the slot's read (the first rows
-    # of the context's history, which only grows), in a list of the request's
-    # own, carrying the caller's values as set. Should a clock rewind leave
-    # the attributes the read selected after exposedAt, those are sent
-    # stamped at exposedAt instead, in rows of their own.
+    # The units and the attribute rows set by the slot's read, in a list of the
+    # request's own, carrying the caller's values as set. Should a clock
+    # rewind leave the attributes the read selected after exposedAt, those
+    # are sent stamped at exposedAt instead, in rows of their own.
     def served_payload(assignment, exposed_at)
       units = assignment.serving_units
-      read = @attributes.first(assignment.serving_attribute_count)
+      read = serving_rows(assignment)
+      return nil if read.nil?
       return [units, read] if served_at?(assignment, exposed_at, units, read)
 
       selected = assignment.switchback_entry.switchback.source_paths.filter_map do |path|
@@ -1054,6 +1055,19 @@ class Context
         end
       end
       served_at?(assignment, exposed_at, units, clamped) ? [units, clamped] : nil
+    end
+
+    # The rows of the context's history the slot's read saw, in a list of
+    # their own: up to the last row it saw, found by identity (history only
+    # grows, but an ordinary publish hands the publisher the history itself,
+    # as 1.4.0 did, and a publisher may remove rows from it). nil when that
+    # row is gone, so the rows the read saw can't be told apart.
+    def serving_rows(assignment)
+      last = assignment.serving_last_attribute
+      return [] if last.nil?
+
+      i = @attributes.rindex { |attribute| attribute.equal?(last) }
+      i.nil? ? nil : @attributes.first(i + 1)
     end
 
     # Whether the Collector, resolving the cluster from these units and
@@ -2216,16 +2230,16 @@ class Context
       serving = cached&.serving
       read_at = cached&.serving_read_at
       units = cached&.serving_units
-      attribute_count = cached&.serving_attribute_count
+      last_attribute = cached&.serving_last_attribute
       if serving.nil? || serving.status == Absmartly::Switchback::Serving::ABSENT
         # The units and the attributes set so far, as the read sees them; an
         # exposure that the final payload no longer resolves to this cluster is
         # published with these. The attribute history only grows, so the slot
-        # keeps how many rows the read saw rather than a list of its own.
+        # keeps the last row the read saw rather than a list of its own.
         # Their values are the caller's objects: changing one in place after
         # set_attribute is unsupported, as in the Java and JavaScript SDKs.
         units = @units.transform_keys(&:to_s).freeze
-        attribute_count = @attributes.length
+        last_attribute = @attributes.last
         serving = resolve_switchback_serving(entry, now, units, @attributes)
         read_at = now
       end
@@ -2241,7 +2255,7 @@ class Context
       assignment.serving = serving
       assignment.serving_read_at = read_at
       assignment.serving_units = units
-      assignment.serving_attribute_count = attribute_count
+      assignment.serving_last_attribute = last_attribute
       assignment.switchback_entry = entry
       assignment.id = entry.data.id
       if override.nil?
@@ -2535,7 +2549,7 @@ class Assignment
                 :rule_override, :rule_variant, :rule_missing_unit, :rule_key,
                 :suppressed, :holdouts, :matched_holdouts, :holdout_assignments, :holdout_arm_count,
                 :switchback, :serving, :switchback_silent, :custom_assignment, :switchback_key,
-                :serving_read_at, :switchback_entry, :serving_units, :serving_attribute_count
+                :serving_read_at, :switchback_entry, :serving_units, :serving_last_attribute
 
   def initialize
     @variant = 0
