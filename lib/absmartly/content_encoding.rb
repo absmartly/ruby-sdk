@@ -1,0 +1,78 @@
+# frozen_string_literal: true
+
+require "zlib"
+
+module Absmartly
+  # Content negotiation for DefaultHttpClient's GET (the context fetch).
+  # Internal: nothing here is public API.
+  #
+  # Ruby has no built-in Brotli decoder, so br is advertised only when the
+  # application bundles the optional `brotli` gem at 0.9.1 or later (the
+  # first release with the CVE-2026-111497 decoder fix). Without it nothing
+  # changes: Net::HTTP sends its own Accept-Encoding and decodes gzip and
+  # deflate itself.
+  module ContentEncoding
+    # Net::HTTP's own list, with br added.
+    ACCEPT_ENCODING = "br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3"
+    MINIMUM_BROTLI_VERSION = Gem::Version.new("0.9.1")
+
+    # Net::HTTP inflates gzip and deflate with the same zlib/gzip auto-detect.
+    INFLATE = lambda do |data|
+      return data if data.empty?
+
+      inflater = Zlib::Inflate.new(32 + Zlib::MAX_WBITS)
+      begin
+        inflater.inflate(data) << inflater.finish
+      ensure
+        inflater.close
+      end
+    end
+
+    DECODERS = {
+      "br" => ->(data) { data.empty? ? data : Brotli.inflate(data) },
+      "gzip" => INFLATE,
+      "x-gzip" => INFLATE,
+      "deflate" => INFLATE,
+      "identity" => ->(data) { data },
+      "none" => ->(data) { data }
+    }.freeze
+
+    # Loaded with the SDK, as its other dependencies are, so no fetch (on a
+    # background thread, too) runs a require.
+    def self.load_brotli
+      require "brotli"
+      Gem::Version.new(Brotli::VERSION) >= MINIMUM_BROTLI_VERSION
+    rescue LoadError, StandardError
+      false
+    end
+
+    BROTLI = load_brotli
+    private_constant :BROTLI
+
+    def self.brotli?
+      BROTLI
+    end
+
+    def self.accept_encoding?(headers)
+      !headers.nil? && headers.any? { |key, _| key.to_s.casecmp?("accept-encoding") }
+    end
+
+    # Decodes the body in place as Net::HTTP would have, br included. A
+    # partial (Content-Range) body or an unknown coding is left as received,
+    # as Net::HTTP leaves it; a corrupt body raises the decoder's error
+    # (Zlib::Error, Brotli::Error).
+    def self.decode(response)
+      headers = response.headers
+      codings = headers["Content-Encoding"].to_s.split(",").map { |c| c.strip.downcase }.reject(&:empty?)
+      return response if codings.empty? || headers["Content-Range"]
+      return response unless codings.all? { |c| DECODERS.key?(c) }
+
+      body = response.body.to_s
+      decoded = codings.reverse.inject(body.b) { |data, coding| DECODERS[coding].call(data) }
+      headers.delete("Content-Encoding")
+      headers["Content-Length"] = decoded.bytesize.to_s if headers["Content-Length"]
+      response.env.body = decoded.force_encoding(body.encoding)
+      response
+    end
+  end
+end

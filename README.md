@@ -17,8 +17,18 @@ bundle add absmartly-sdk --version "~> 1.5"
 If bundler is not being used to manage dependencies, install the gem by executing:
 
 ```bash
-gem install absmartly-sdk -v 1.5.0
+gem install absmartly-sdk -v 1.5.1
 ```
+
+### Brotli-compressed context fetches (optional)
+
+The SDK always fetches the context with gzip. To also accept Brotli (`br`), which is smaller, add the `brotli` gem (0.9.1 or later, Ruby 3.1+) to the application's Gemfile:
+
+```ruby
+gem "brotli", ">= 0.9.1"
+```
+
+When it is installed, the context fetch sends `Accept-Encoding: br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3` and decodes `br`, `gzip` and `deflate` bodies itself. The SDK does not depend on the gem: without it (or with a release older than 0.9.1, which bundles a Brotli decoder affected by CVE-2026-111497) nothing changes. If the request headers (`Client#headers`) already set `Accept-Encoding`, that value is sent and Net::HTTP decodes the response as before. A custom `HttpClient` is not affected.
 
 ## Getting Started
 

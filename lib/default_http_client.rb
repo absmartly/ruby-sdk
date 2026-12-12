@@ -5,6 +5,7 @@ require "faraday/net_http_persistent"
 require "faraday/retry"
 require "uri"
 require_relative "http_client"
+require_relative "absmartly/content_encoding"
 
 class DefaultHttpClient < HttpClient
   RETRY_METHODS = %i[get put].freeze
@@ -53,8 +54,16 @@ class DefaultHttpClient < HttpClient
   # def context_data
   # end
 
+  # Advertises br, and decodes the body itself, only when the optional
+  # `brotli` gem is available and the caller set no Accept-Encoding; otherwise
+  # Net::HTTP negotiates gzip and deflate as in 1.5.0.
   def get(url, query, headers)
-    @session.get(url, query, headers)
+    unless Absmartly::ContentEncoding.brotli? && !Absmartly::ContentEncoding.accept_encoding?(headers)
+      return @session.get(url, query, headers)
+    end
+
+    headers = (headers || {}).merge("Accept-Encoding" => Absmartly::ContentEncoding::ACCEPT_ENCODING)
+    Absmartly::ContentEncoding.decode(@session.get(url, query, headers))
   end
 
   def put(url, query, headers, body)
