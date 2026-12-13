@@ -182,10 +182,14 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
 
     it "leaves a replacement session's negotiation and decoding to it" do
       server.encoding = "gzip"
-      client.session = Faraday.new("") { |f| f.adapter :net_http }
-      response = fetch
-      expect(server.requests.last["accept-encoding"]).to eq("gzip;q=1.0,deflate;q=0.6,identity;q=0.3")
-      expect(response.body).to eq(payload)
+      %i[net_http net_http_persistent].each do |adapter|
+        replacement = Faraday.new("") { |f| f.adapter adapter }
+        client.session = replacement
+        response = fetch
+        expect(server.requests.last["accept-encoding"]).to eq("gzip;q=1.0,deflate;q=0.6,identity;q=0.3")
+        expect(response.body).to eq(payload)
+        replacement.close
+      end
     end
 
     it "negotiates br again when the original session is assigned back" do
@@ -196,10 +200,17 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       expect(server.served).to eq(["br"])
     end
 
-    it "holds no reference to a replaced session" do
-      client.session = Faraday.new("") { |f| f.adapter :net_http }
-      held = client.instance_variables.map { |name| client.instance_variable_get(name) }
-      expect(held.grep(Faraday::Connection)).to eq([client.session])
+    it "lets a replaced session be garbage-collected" do
+      # Built on its own thread, so no stack slot of this one refers to it.
+      kept, original_id = Thread.new do
+        owner = DefaultHttpClient.create(DefaultHttpClientConfig.create)
+        id = owner.session.object_id
+        owner.session = Faraday.new("") { |f| f.adapter :net_http }
+        [owner, id]
+      end.value
+      3.times { GC.start(full_mark: true, immediate_sweep: true) }
+      expect(ObjectSpace.each_object(Faraday::Connection).map(&:object_id)).not_to include(original_id)
+      expect(kept.session).to be_a(Faraday::Connection)
     end
 
     it "sends a session-level Accept-Encoding and returns the body undecoded" do
