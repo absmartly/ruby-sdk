@@ -28,7 +28,7 @@ By default the SDK fetches the context with gzip. To also accept Brotli (`br`), 
 gem "brotli", ">= 0.9.1"
 ```
 
-When it is installed, the context fetch sends `Accept-Encoding: br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3` and decodes `br`, `gzip` and `deflate` bodies itself. The SDK does not depend on the gem: without it (or with a release older than 0.9.1, which bundles a Brotli decoder affected by CVE-2026-111497) nothing changes. If the request headers (`Client#headers`) already set `Accept-Encoding`, that value is sent and Net::HTTP decodes the response as before. A custom `HttpClient` is not affected.
+When it is installed, the context fetch sends `Accept-Encoding: br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3` and decodes a `br`, `gzip` or `deflate` body itself (one coding; a list of codings or an unknown one fails the fetch with `Absmartly::ContentEncoding::UnsupportedEncodingError`). The SDK does not depend on the gem: without it (or with a release older than 0.9.1, which bundles a Brotli decoder affected by CVE-2026-111497) nothing changes. If the request headers (`Client#headers`) or the HTTP session (`DefaultHttpClient#session.headers`) already set `Accept-Encoding`, that value is sent and decoding is left to the caller: the body is returned as the server sent it, as in 1.5.0. A custom `HttpClient` is not affected.
 
 ## Getting Started
 

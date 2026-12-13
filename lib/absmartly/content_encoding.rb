@@ -17,8 +17,8 @@ module Absmartly
     MINIMUM_BROTLI_VERSION = Gem::Version.new("0.9.1")
 
     # Net::HTTP inflates gzip and deflate with the same zlib/gzip auto-detect
-    # and ignores any bytes after the end of the stream. A truncated stream
-    # gives an empty body, so the fetch fails to deserialize as in 1.5.0.
+    # and ignores any bytes after the end of the stream. A truncated stream is
+    # rejected with an empty body, so the fetch fails to deserialize.
     INFLATE = lambda do |data|
       return data if data.empty?
 
@@ -56,25 +56,36 @@ module Absmartly
       BROTLI
     end
 
-    def self.accept_encoding?(headers)
-      # Faraday sends a symbol key such as :accept_encoding with dashes.
-      !headers.nil? && headers.any? { |key, _| key.to_s.tr("_", "-").casecmp?("accept-encoding") }
+    # Faraday sends a symbol key such as :accept_encoding with dashes.
+    def self.accept_encoding?(*header_sets)
+      header_sets.any? do |headers|
+        !headers.nil? && headers.any? { |key, _| key.to_s.tr("_", "-").casecmp?("accept-encoding") }
+      end
     end
 
-    # Decodes the body in place as Net::HTTP would have, br included. A
-    # partial (Content-Range) body or an unknown coding is left as received,
-    # as Net::HTTP leaves it; a corrupt body raises the decoder's error
-    # (Zlib::Error, Brotli::Error).
+    # Raised for a response in a coding the context fetch can't decode, so
+    # the fetch fails with that reason instead of an undecoded body.
+    class UnsupportedEncodingError < StandardError; end
+
+    # Decodes the body in place, br included, and leaves the response headers
+    # as received. Only one coding is supported, as in the Java and JavaScript
+    # SDKs; a list of codings or an unknown one raises
+    # UnsupportedEncodingError. A partial (Content-Range) body is left as
+    # received, as Net::HTTP leaves it; a corrupt body raises the decoder's
+    # error (Zlib::Error, Brotli::Error).
     def self.decode(response)
       headers = response.headers
-      codings = headers["Content-Encoding"].to_s.split(",").map { |c| c.strip.downcase }.reject(&:empty?)
-      return response if codings.empty? || headers["Content-Range"]
-      return response unless codings.all? { |c| DECODERS.key?(c) }
+      content_encoding = headers["Content-Encoding"].to_s.strip
+      return response if content_encoding.empty? || headers["Content-Range"]
+
+      decoder = DECODERS[content_encoding.downcase]
+      if decoder.nil?
+        raise UnsupportedEncodingError,
+              "Unsupported Content-Encoding #{content_encoding.inspect}: expected one of br, gzip, deflate or identity"
+      end
 
       body = response.body.to_s
-      # The headers stay as received, as 1.5.0's responses kept them.
-      decoded = codings.reverse.inject(body.b) { |data, coding| DECODERS[coding].call(data) }
-      response.env.body = decoded.force_encoding(body.encoding)
+      response.env.body = decoder.call(body.b).force_encoding(body.encoding)
       response
     end
   end

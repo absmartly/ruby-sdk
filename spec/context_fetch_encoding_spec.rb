@@ -8,9 +8,19 @@ require "context_config"
 require "default_http_client"
 require "default_http_client_config"
 
+# Whether a compatible brotli gem is installed, found independently of the SDK,
+# so a broken SDK check fails these specs instead of skipping them.
+BROTLI_GEM_INSTALLED = begin
+  require "brotli"
+  Gem::Version.new(Brotli::VERSION) >= Gem::Version.new("0.9.1")
+rescue LoadError
+  false
+end
+
 # The context fetch's content negotiation (cross-sdk-tests contextFetchBrotli,
-# scenarios 270-274) over a real socket: the server answers br only when the
-# request advertised it, like the harness's context server.
+# scenarios 270-274) over a real socket: the server answers br, else gzip, only
+# when the request advertised it with q > 0, like the harness's context server
+# (context-server/negotiation.py).
 class EncodingTestServer
   attr_reader :requests
   attr_accessor :body, :encoding
@@ -46,8 +56,12 @@ class EncodingTestServer
   end
 
   def negotiate(accept)
-    offered = accept.to_s.split(",").map { |part| part.split(";").first.strip }
-    %w[br gzip].find { |coding| offered.include?(coding) } || :none
+    offered = accept.to_s.split(",").to_h do |part|
+      coding, *params = part.split(";").map(&:strip)
+      q = params.find { |param| param.start_with?("q=") }
+      [coding.downcase, q ? q.delete_prefix("q=").to_f : 1.0]
+    end
+    %w[br gzip].find { |coding| offered.fetch(coding, 0).positive? } || :none
   end
 
   def encode(data, coding)
@@ -81,9 +95,19 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
     client.get("#{server.base_url}/context", { application: "website" }, headers)
   end
 
+  it "uses the brotli gem exactly when a compatible one is installed" do
+    expect(Absmartly::ContentEncoding.brotli?).to be(BROTLI_GEM_INSTALLED)
+  end
+
   context "with the brotli gem" do
     before do
-      skip "the brotli gem (>= 0.9.1, Ruby 3.1+) is not installed" unless Absmartly::ContentEncoding.brotli?
+      skip "the brotli gem (>= 0.9.1, Ruby 3.1+) is not installed" unless BROTLI_GEM_INSTALLED
+    end
+
+    it "is served br by a server that negotiates q-values" do
+      fetch
+      expect(server.negotiate(server.requests.last["accept-encoding"])).to eq("br")
+      expect(server.negotiate("br;q=0,gzip")).to eq("gzip")
     end
 
     it "advertises br, gzip and identity on the GET" do
@@ -113,21 +137,43 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       end
     end
 
-    it "decodes stacked codings in the order they were applied" do
-      server.encoding = "gzip, br"
-      expect(fetch.body).to eq(payload)
-    end
 
     it "raises the decoder's error on a corrupt br body" do
       allow(Brotli).to receive(:inflate).and_raise(Brotli::Error, "corrupt")
       expect { fetch }.to raise_error(Brotli::Error)
     end
 
-    it "keeps a caller's own Accept-Encoding and Net::HTTP's decoding" do
-      fetch("Accept-Encoding" => "gzip")
+    it "fails the context with the reason when the server stacks codings" do
+      server.encoding = "gzip, br"
+      sdk = ABSmartly.new(server.base_url, api_key: "k", application: "website", environment: "dev")
+      config = ContextConfig.create
+      config.set_unit("user_id", "123")
+      context = sdk.create_context(config)
+      context.wait_until_ready
+      expect(context.failed?).to be(true)
+      expect(context.ready_error).to be_a(Absmartly::ContentEncoding::UnsupportedEncodingError)
+      expect(context.ready_error.message).to include('"gzip, br"')
+      context.close
+    end
+
+    # As in 1.5.0: Net::HTTP leaves the body to a caller that set its own
+    # Accept-Encoding, so the gzip bytes come back as received.
+    it "sends a caller's own Accept-Encoding and returns the body undecoded" do
+      server.encoding = "gzip"
+      [{ "Accept-Encoding" => "gzip" }, { accept_encoding: "gzip" }].each do |headers|
+        response = fetch(headers)
+        expect(server.requests.last["accept-encoding"]).to eq("gzip")
+        expect(response.body.b).to start_with("\x1F\x8B".b)
+        expect(Zlib.gunzip(response.body)).to eq(payload.b)
+      end
+    end
+
+    it "sends a session-level Accept-Encoding and returns the body undecoded" do
+      server.encoding = "gzip"
+      client.session.headers["Accept-Encoding"] = "gzip"
+      response = fetch
       expect(server.requests.last["accept-encoding"]).to eq("gzip")
-      fetch(accept_encoding: "gzip")
-      expect(server.requests.last["accept-encoding"]).to eq("gzip")
+      expect(Zlib.gunzip(response.body)).to eq(payload.b)
     end
 
     it "creates and refreshes a context from br bodies through the public API" do
@@ -173,8 +219,7 @@ RSpec.describe Absmartly::ContentEncoding do
     expect(described_class.decode(res).body).to eq("{}")
   end
 
-  it "leaves an unknown coding and a partial body as received" do
-    expect(described_class.decode(response("zz", "Content-Encoding" => "zstd")).body).to eq("zz")
+  it "leaves a partial body as received" do
     res = response("zz", "Content-Encoding" => "gzip", "Content-Range" => "bytes 0-1/9")
     expect(described_class.decode(res).body).to eq("zz")
   end
@@ -190,29 +235,25 @@ RSpec.describe Absmartly::ContentEncoding do
     expect(described_class.decode(res).body).to eq("{}")
   end
 
-  it "gives an empty body for a truncated gzip stream, as Net::HTTP does" do
+  it "rejects a truncated gzip stream with an empty body" do
     data = Zlib.gzip((1..400).map { |i| %({"n":#{i}}) }.join(","))
     res = response(data[0, data.bytesize - 3], "Content-Encoding" => "gzip")
     expect(described_class.decode(res).body).to eq("")
   end
 
-  it "leaves a list with an unknown coding entirely as received" do
-    body = Zlib.gzip("{}")
-    res = described_class.decode(response(body, "Content-Encoding" => "gzip, zstd"))
-    expect(res.body).to eq(body)
-    expect(res.headers["Content-Encoding"]).to eq("gzip, zstd")
+  it "rejects a list of codings or an unknown coding with a clear error" do
+    ["gzip, br", "gzip, identity", "gzip, ", "zstd"].each do |codings|
+      expect { described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => codings)) }
+        .to raise_error(described_class::UnsupportedEncodingError, /Unsupported Content-Encoding "#{codings.strip}"/)
+    end
+  end
+
+  it "returns an identity body as received" do
+    expect(described_class.decode(response("{}", "Content-Encoding" => "identity")).body).to eq("{}")
   end
 
   it "decodes an empty br body to an empty body" do
     expect(described_class.decode(response("", "Content-Encoding" => "br")).body).to eq("")
-  end
-
-  it "skips identity in a list of codings" do
-    expect(described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => "gzip, identity")).body).to eq("{}")
-  end
-
-  it "ignores empty members of a list of codings" do
-    expect(described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => "gzip, ")).body).to eq("{}")
   end
 
   it "decodes a deflate (zlib) body as Net::HTTP does" do

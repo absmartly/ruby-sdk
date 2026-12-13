@@ -55,10 +55,11 @@ class DefaultHttpClient < HttpClient
   # end
 
   # Advertises br, and decodes the body itself, only when the optional
-  # `brotli` gem is available and the caller set no Accept-Encoding; otherwise
-  # Net::HTTP negotiates gzip and deflate as in 1.5.0.
+  # `brotli` gem is available and neither the request nor the session sets an
+  # Accept-Encoding; otherwise Net::HTTP negotiates gzip and deflate as in 1.5.0.
   def get(url, query, headers)
-    unless Absmartly::ContentEncoding.brotli? && !Absmartly::ContentEncoding.accept_encoding?(headers)
+    unless Absmartly::ContentEncoding.brotli? &&
+           !Absmartly::ContentEncoding.accept_encoding?(headers, @session.headers)
       return @session.get(url, query, headers)
     end
 
