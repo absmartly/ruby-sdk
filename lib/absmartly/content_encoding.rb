@@ -79,10 +79,12 @@ module Absmartly
 
       body = response.body.to_s
       decoded = decoder.call(body.b)
-      # An error body that decodes to nothing keeps the server's status as
-      # its message, so the failure still says what went wrong.
-      decoded = +"HTTP #{response.status}" if decoded.empty? && !body.empty? && !response.success?
-      response.env.body = decoded.force_encoding(body.encoding)
+      response.env.body =
+        if decoded.empty? && !body.empty? && !response.success?
+          "HTTP #{response.status}"
+        else
+          decoded.force_encoding(body.encoding)
+        end
       response
     rescue StandardError => e
       # A br-labelled error page that is not Brotli is returned as received,

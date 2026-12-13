@@ -30,6 +30,7 @@ class DefaultHttpClient < HttpClient
         http.idle_timeout = config.pool_idle_timeout
       end
     end
+    @own_session = @session
   end
 
   # Timeouts are retried on GET and PUT, as in v1.3.0. Refused connections
@@ -55,15 +56,18 @@ class DefaultHttpClient < HttpClient
   # end
 
   # Advertises br, and decodes the body itself, only when the optional
-  # `brotli` gem is available and neither the request nor the session sets an
-  # Accept-Encoding; otherwise Net::HTTP negotiates gzip and deflate.
+  # `brotli` gem is available, the session is the one this client created (a
+  # replacement session owns its own decoding) and neither the request nor
+  # the session sets an Accept-Encoding; otherwise Net::HTTP negotiates gzip
+  # and deflate.
   def get(url, query, headers)
-    return @session.get(url, query, headers) unless Absmartly::ContentEncoding.brotli?
+    unless Absmartly::ContentEncoding.brotli? && @session.equal?(@own_session)
+      return @session.get(url, query, headers)
+    end
 
     advertised = false
     response = @session.get(url, query, headers) do |request|
-      # The session's and the caller's headers, merged case-insensitively.
-      unless request.headers.key?("Accept-Encoding")
+      unless request.headers.keys.any? { |key| key.casecmp?("Accept-Encoding") }
         request.headers["Accept-Encoding"] = Absmartly::ContentEncoding::ACCEPT_ENCODING
         advertised = true
       end

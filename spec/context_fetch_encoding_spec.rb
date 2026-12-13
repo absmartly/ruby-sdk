@@ -172,6 +172,22 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       end
     end
 
+    it "advertises br again once a session-level Accept-Encoding is cleared" do
+      client.session.headers["Accept-Encoding"] = "identity"
+      client.session.headers.clear
+      fetch
+      expect(server.served).to eq(["br"])
+    end
+
+    # A replacement session owns its decoding, as in 1.5.0.
+    it "leaves a replacement session's negotiation and decoding to it" do
+      server.encoding = "gzip"
+      client.session = Faraday.new("") { |f| f.adapter :net_http }
+      response = fetch
+      expect(server.requests.last["accept-encoding"]).to eq("gzip;q=1.0,deflate;q=0.6,identity;q=0.3")
+      expect(response.body).to eq(payload)
+    end
+
     it "sends a session-level Accept-Encoding and returns the body undecoded" do
       server.encoding = "gzip"
       client.session.headers["Accept-Encoding"] = "gzip"
@@ -243,6 +259,14 @@ RSpec.describe Absmartly::ContentEncoding do
     data = Zlib.gzip((1..400).map { |i| %({"n":#{i}}) }.join(","))
     res = described_class.decode(error_response(data[0, data.bytesize - 3], "gzip"))
     expect(res.body).to eq("HTTP 503")
+  end
+
+  it "writes the status message in its own encoding whatever the response charset" do
+    data = Zlib.gzip((1..400).map { |i| %({"n":#{i}}) }.join(","))
+    res = error_response(data[0, data.bytesize - 3].force_encoding(Encoding::UTF_16LE), "gzip")
+    body = described_class.decode(res).body
+    expect(body).to eq("HTTP 503")
+    expect("ready_error: #{body}").to eq("ready_error: HTTP 503")
   end
 
   it "keeps an empty error body empty" do
