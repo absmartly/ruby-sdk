@@ -22,12 +22,13 @@ end
 # when the request advertised it with q > 0, like the harness's context server
 # (context-server/negotiation.py).
 class EncodingTestServer
-  attr_reader :requests
+  attr_reader :requests, :sent
   attr_accessor :body, :encoding
 
   def initialize
     @server = TCPServer.new("127.0.0.1", 0)
     @requests = []
+    @sent = []
     @body = '{"experiments":[]}'
     @thread = Thread.new { loop { handle(@server.accept) } rescue IOError }
   end
@@ -47,6 +48,7 @@ class EncodingTestServer
     coding = encoding || negotiate(headers["accept-encoding"])
     coding = nil if coding == :none
     payload = encode(body.b, coding)
+    @sent << payload
     client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n")
     client.write("Content-Encoding: #{coding}\r\n") unless coding.nil?
     client.write("Content-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n")
@@ -163,8 +165,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       [{ "Accept-Encoding" => "gzip" }, { accept_encoding: "gzip" }].each do |headers|
         response = fetch(headers)
         expect(server.requests.last["accept-encoding"]).to eq("gzip")
-        expect(response.body.b).to start_with("\x1F\x8B".b)
-        expect(Zlib.gunzip(response.body)).to eq(payload.b)
+        expect(response.body.b).to eq(server.sent.last)
       end
     end
 
@@ -173,7 +174,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       client.session.headers["Accept-Encoding"] = "gzip"
       response = fetch
       expect(server.requests.last["accept-encoding"]).to eq("gzip")
-      expect(Zlib.gunzip(response.body)).to eq(payload.b)
+      expect(response.body.b).to eq(server.sent.last)
     end
 
     it "creates and refreshes a context from br bodies through the public API" do
