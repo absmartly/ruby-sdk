@@ -165,7 +165,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
     # Accept-Encoding, so the gzip bytes come back as received.
     it "sends a caller's own Accept-Encoding and returns the body undecoded" do
       server.encoding = "gzip"
-      [{ "Accept-Encoding" => "gzip" }, { accept_encoding: "gzip" }].each do |headers|
+      [{ "Accept-Encoding" => "gzip" }, { "accept-encoding" => "gzip" }, { accept_encoding: "gzip" }].each do |headers|
         response = fetch(headers)
         expect(server.requests.last["accept-encoding"]).to eq("gzip")
         expect(response.body.b).to eq(server.sent.last)
@@ -190,7 +190,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
 
     it "sends a session-level Accept-Encoding and returns the body undecoded" do
       server.encoding = "gzip"
-      client.session.headers["Accept-Encoding"] = "gzip"
+      client.session.headers["accept-encoding"] = "gzip"
       response = fetch
       expect(server.requests.last["accept-encoding"]).to eq("gzip")
       expect(response.body.b).to eq(server.sent.last)
