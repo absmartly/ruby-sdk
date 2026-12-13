@@ -246,6 +246,10 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
   context "without the brotli gem" do
     before { allow(Absmartly::ContentEncoding).to receive(:brotli?).and_return(false) }
 
+    it "tracks no session ownership, holding what 1.5.0 held" do
+      expect(client.instance_variables).to contain_exactly(:@config, :@session)
+    end
+
     it "sends Net::HTTP's own Accept-Encoding and still decodes gzip" do
       response = fetch
       expect(server.requests.last["accept-encoding"]).to eq("gzip;q=1.0,deflate;q=0.6,identity;q=0.3")

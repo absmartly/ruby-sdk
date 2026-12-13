@@ -30,6 +30,8 @@ class DefaultHttpClient < HttpClient
         http.idle_timeout = config.pool_idle_timeout
       end
     end
+    return unless Absmartly::ContentEncoding.brotli?
+
     # Weak, so a session replaced by the caller can still be collected.
     @own_sessions = ObjectSpace::WeakMap.new
     @own_sessions[@session] = true
