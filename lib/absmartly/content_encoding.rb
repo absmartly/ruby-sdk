@@ -16,13 +16,15 @@ module Absmartly
     ACCEPT_ENCODING = "br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3"
     MINIMUM_BROTLI_VERSION = Gem::Version.new("0.9.1")
 
-    # Net::HTTP inflates gzip and deflate with the same zlib/gzip auto-detect.
+    # Net::HTTP inflates gzip and deflate with the same zlib/gzip auto-detect,
+    # and ignores any bytes after the end of the stream.
     INFLATE = lambda do |data|
       return data if data.empty?
 
       inflater = Zlib::Inflate.new(32 + Zlib::MAX_WBITS)
       begin
-        inflater.inflate(data) << inflater.finish
+        out = inflater.inflate(data)
+        inflater.finished? ? out : out << inflater.finish
       ensure
         inflater.close
       end
@@ -54,7 +56,8 @@ module Absmartly
     end
 
     def self.accept_encoding?(headers)
-      !headers.nil? && headers.any? { |key, _| key.to_s.casecmp?("accept-encoding") }
+      # Faraday sends a symbol key such as :accept_encoding with dashes.
+      !headers.nil? && headers.any? { |key, _| key.to_s.tr("_", "-").casecmp?("accept-encoding") }
     end
 
     # Decodes the body in place as Net::HTTP would have, br included. A

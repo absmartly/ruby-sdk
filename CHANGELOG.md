@@ -2,7 +2,7 @@
 
 A patch release of 1.5.0: no class, method signature, return value or error changes, and nothing changes unless the application installs the optional `brotli` gem.
 
-### Fixed
+### Changed
 - The context fetch (`GET {endpoint}/context`, on create and on `refresh`) can now receive Brotli-compressed data, as the cross-SDK suite requires (contextFetchBrotli, scenarios 273-274). Ruby has no built-in Brotli decoder, so the SDK uses the `brotli` gem when the application installs it (0.9.1 or later, the first release with the CVE-2026-111497 decoder fix; it needs Ruby 3.1+); the SDK does not depend on it. With it, the fetch sends `Accept-Encoding: br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3` and decodes `br`, `gzip` and `deflate` bodies (and responses without `Content-Encoding`, as before); a corrupt body raises the decoder's error and fails the fetch as a corrupt gzip body did. Without it, or with an older release, the fetch sends Net::HTTP's own `gzip;q=1.0,deflate;q=0.6,identity;q=0.3` exactly as 1.5.0 did. Request headers that already set `Accept-Encoding` are sent as they are, and custom `HttpClient`s are unchanged. Who is affected: applications that have the `brotli` gem (>= 0.9.1) installed, whose context fetches are then served `br` by servers that prefer it; nobody else.
 - The `X-Agent` header is now `absmartly-ruby-sdk/1.5.1`.
 

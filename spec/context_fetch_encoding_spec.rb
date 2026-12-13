@@ -119,6 +119,8 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
     it "keeps a caller's own Accept-Encoding and Net::HTTP's decoding" do
       fetch("Accept-Encoding" => "gzip")
       expect(server.requests.last["accept-encoding"]).to eq("gzip")
+      fetch(accept_encoding: "gzip")
+      expect(server.requests.last["accept-encoding"]).to eq("gzip")
     end
 
     it "creates and refreshes a context from br bodies through the public API" do
@@ -170,6 +172,28 @@ RSpec.describe Absmartly::ContentEncoding do
     expect(described_class.decode(res).body).to eq("zz")
   end
 
+  it "matches codings case-insensitively and reads x-gzip as gzip" do
+    %w[GZIP x-gzip].each do |coding|
+      expect(described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => coding)).body).to eq("{}")
+    end
+  end
+
+  it "ignores bytes after the end of a gzip stream, as Net::HTTP does" do
+    res = response(Zlib.gzip("{}") + "JUNK", "Content-Encoding" => "gzip")
+    expect(described_class.decode(res).body).to eq("{}")
+  end
+
+  it "leaves a list with an unknown coding entirely as received" do
+    body = Zlib.gzip("{}")
+    res = described_class.decode(response(body, "Content-Encoding" => "gzip, zstd"))
+    expect(res.body).to eq(body)
+    expect(res.headers["Content-Encoding"]).to eq("gzip, zstd")
+  end
+
+  it "decodes an empty br body to an empty body" do
+    expect(described_class.decode(response("", "Content-Encoding" => "br")).body).to eq("")
+  end
+
   it "decodes a deflate (zlib) body as Net::HTTP does" do
     res = response(Zlib::Deflate.deflate("{}"), "Content-Encoding" => "deflate")
     expect(described_class.decode(res).body).to eq("{}")
@@ -187,8 +211,10 @@ RSpec.describe Absmartly::ContentEncoding do
     expect(described_class.load_brotli).to be(true)
   end
 
-  it "reports brotli unavailable when the gem is not installed" do
+  it "reports brotli unavailable when the gem is not installed or fails to load" do
     allow(described_class).to receive(:require).with("brotli").and_raise(LoadError)
+    expect(described_class.load_brotli).to be(false)
+    allow(described_class).to receive(:require).with("brotli").and_raise(RuntimeError)
     expect(described_class.load_brotli).to be(false)
   end
 end
