@@ -65,7 +65,9 @@ class DefaultHttpClient < HttpClient
   # the session sets an Accept-Encoding; otherwise Net::HTTP negotiates gzip
   # and deflate.
   def get(url, query, headers)
-    unless Absmartly::ContentEncoding.brotli? && @own_sessions.key?(@session)
+    # A client built without this constructor (a subclass that skips super)
+    # has no ownership map: its session is treated as the caller's, as in 1.5.0.
+    unless Absmartly::ContentEncoding.brotli? && @own_sessions&.key?(@session)
       return @session.get(url, query, headers)
     end
 

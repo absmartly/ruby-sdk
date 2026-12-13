@@ -192,6 +192,21 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       end
     end
 
+    it "leaves a client built without its constructor on Net::HTTP's own negotiation" do
+      server.encoding = "gzip"
+      subclass = Class.new(DefaultHttpClient) do
+        def initialize(config)
+          @config = config
+          @session = Faraday.new("") { |f| f.adapter :net_http }
+        end
+      end
+      own = subclass.new(DefaultHttpClientConfig.create)
+      response = own.get("#{server.base_url}/context", nil, {})
+      expect(server.requests.last["accept-encoding"]).to eq("gzip;q=1.0,deflate;q=0.6,identity;q=0.3")
+      expect(response.body).to eq(payload)
+      own.close
+    end
+
     it "negotiates br again when the original session is assigned back" do
       original = client.session
       client.session = Faraday.new("") { |f| f.adapter :net_http }
