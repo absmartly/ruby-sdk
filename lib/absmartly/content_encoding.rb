@@ -78,7 +78,8 @@ module Absmartly
       content_encoding = headers["Content-Encoding"].to_s.strip
       return response if content_encoding.empty? || headers["Content-Range"]
 
-      decoder = DECODERS[content_encoding.downcase]
+      coding = content_encoding.downcase
+      decoder = DECODERS[coding]
       # An error response keeps its own status and body for the caller.
       return response if decoder.nil? && !response.success?
       if decoder.nil?
@@ -88,6 +89,12 @@ module Absmartly
 
       body = response.body.to_s
       response.env.body = decoder.call(body.b).force_encoding(body.encoding)
+      response
+    rescue StandardError => e
+      # A br-labelled error page that is not Brotli is returned as received,
+      # as Net::HTTP (which does not decode br) returns it.
+      raise unless coding == "br" && !response.success? && defined?(Brotli::Error) && e.is_a?(Brotli::Error)
+
       response
     end
   end

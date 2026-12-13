@@ -254,6 +254,38 @@ RSpec.describe Absmartly::ContentEncoding do
     end
   end
 
+  def error_response(body, coding)
+    Faraday::Response.new(Faraday::Env.from(status: 503, body: body,
+                                            response_headers: Faraday::Utils::Headers.new("Content-Encoding" => coding)))
+  end
+
+  it "decodes an error response's gzip body so its text reaches the caller" do
+    expect(described_class.decode(error_response(Zlib.gzip("unavailable"), "gzip")).body).to eq("unavailable")
+  end
+
+  # As Net::HTTP, which decodes gzip on every status, raises it in 1.5.0.
+  it "raises on an error response with a corrupt gzip body" do
+    expect { described_class.decode(error_response("unavailable", "gzip")) }.to raise_error(Zlib::Error)
+  end
+
+  context "with the brotli gem" do
+    before { skip "the brotli gem (>= 0.9.1, Ruby 3.1+) is not installed" unless BROTLI_GEM_INSTALLED }
+
+    it "decodes an error response's br body so its text reaches the caller" do
+      expect(described_class.decode(error_response(Brotli.deflate("unavailable"), "br")).body).to eq("unavailable")
+    end
+
+    it "returns a br-labelled error page that is not Brotli as received" do
+      expect(described_class.decode(error_response("unavailable", "br")).body).to eq("unavailable")
+    end
+
+    it "still raises on a successful response with a corrupt br body" do
+      res = Faraday::Response.new(Faraday::Env.from(status: 200, body: "not brotli",
+                                                    response_headers: Faraday::Utils::Headers.new("Content-Encoding" => "br")))
+      expect { described_class.decode(res) }.to raise_error(Brotli::Error)
+    end
+  end
+
   it "leaves an error response with an unsupported coding to the caller" do
     res = Faraday::Response.new(Faraday::Env.from(status: 502, body: "bad gateway",
                                                   response_headers: Faraday::Utils::Headers.new("Content-Encoding" => "zstd")))
