@@ -16,15 +16,16 @@ module Absmartly
     ACCEPT_ENCODING = "br;q=1.0,gzip;q=1.0,deflate;q=0.6,identity;q=0.3"
     MINIMUM_BROTLI_VERSION = Gem::Version.new("0.9.1")
 
-    # Net::HTTP inflates gzip and deflate with the same zlib/gzip auto-detect,
-    # and ignores any bytes after the end of the stream.
+    # Net::HTTP inflates gzip and deflate with the same zlib/gzip auto-detect
+    # and ignores any bytes after the end of the stream. A truncated stream
+    # gives an empty body, so the fetch fails to deserialize as in 1.5.0.
     INFLATE = lambda do |data|
       return data if data.empty?
 
       inflater = Zlib::Inflate.new(32 + Zlib::MAX_WBITS)
       begin
         out = inflater.inflate(data)
-        inflater.finished? ? out : out << inflater.finish
+        inflater.finished? ? out : out.clear
       ensure
         inflater.close
       end
@@ -71,9 +72,8 @@ module Absmartly
       return response unless codings.all? { |c| DECODERS.key?(c) }
 
       body = response.body.to_s
+      # The headers stay as received, as 1.5.0's responses kept them.
       decoded = codings.reverse.inject(body.b) { |data, coding| DECODERS[coding].call(data) }
-      headers.delete("Content-Encoding")
-      headers["Content-Length"] = decoded.bytesize.to_s if headers["Content-Length"]
       response.env.body = decoded.force_encoding(body.encoding)
       response
     end

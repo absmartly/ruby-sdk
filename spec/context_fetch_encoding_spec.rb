@@ -35,9 +35,10 @@ class EncodingTestServer
     end
     @requests << headers
     coding = encoding || negotiate(headers["accept-encoding"])
+    coding = nil if coding == :none
     payload = encode(body.b, coding)
     client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n")
-    client.write("Content-Encoding: #{coding}\r\n") unless coding == "identity"
+    client.write("Content-Encoding: #{coding}\r\n") unless coding.nil?
     client.write("Content-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n")
     client.write(payload)
   ensure
@@ -46,7 +47,7 @@ class EncodingTestServer
 
   def negotiate(accept)
     offered = accept.to_s.split(",").map { |part| part.split(";").first.strip }
-    %w[br gzip].find { |coding| offered.include?(coding) } || "identity"
+    %w[br gzip].find { |coding| offered.include?(coding) } || :none
   end
 
   def encode(data, coding)
@@ -95,12 +96,18 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       response = fetch
       expect(response.body).to eq(payload)
       expect(response.body.encoding).to eq(Encoding::UTF_8)
-      expect(response.headers["Content-Encoding"]).to be_nil
-      expect(response.headers["Content-Length"]).to eq(payload.bytesize.to_s)
+      expect(response.headers["Content-Encoding"]).to eq("br")
+      expect(response.headers["Content-Length"]).to eq(Brotli.deflate(payload).bytesize.to_s)
     end
 
-    it "decodes gzip and identity bodies too" do
-      %w[gzip identity].each do |coding|
+    it "advertises br and decodes with nil query and headers" do
+      response = client.get("#{server.base_url}/context", nil, nil)
+      expect(server.requests.last["accept-encoding"]).to start_with("br;")
+      expect(response.body).to eq(payload)
+    end
+
+    it "decodes gzip, explicit identity and unencoded bodies too" do
+      ["gzip", "identity", :none].each do |coding|
         server.encoding = coding
         expect(fetch.body).to eq(payload)
       end
@@ -183,6 +190,12 @@ RSpec.describe Absmartly::ContentEncoding do
     expect(described_class.decode(res).body).to eq("{}")
   end
 
+  it "gives an empty body for a truncated gzip stream, as Net::HTTP does" do
+    data = Zlib.gzip((1..400).map { |i| %({"n":#{i}}) }.join(","))
+    res = response(data[0, data.bytesize - 3], "Content-Encoding" => "gzip")
+    expect(described_class.decode(res).body).to eq("")
+  end
+
   it "leaves a list with an unknown coding entirely as received" do
     body = Zlib.gzip("{}")
     res = described_class.decode(response(body, "Content-Encoding" => "gzip, zstd"))
@@ -192,6 +205,10 @@ RSpec.describe Absmartly::ContentEncoding do
 
   it "decodes an empty br body to an empty body" do
     expect(described_class.decode(response("", "Content-Encoding" => "br")).body).to eq("")
+  end
+
+  it "skips identity in a list of codings" do
+    expect(described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => "gzip, identity")).body).to eq("{}")
   end
 
   it "decodes a deflate (zlib) body as Net::HTTP does" do
