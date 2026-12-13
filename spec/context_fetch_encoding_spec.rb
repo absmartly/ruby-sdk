@@ -248,8 +248,16 @@ RSpec.describe Absmartly::ContentEncoding do
     end
   end
 
-  it "returns an identity body as received" do
-    expect(described_class.decode(response("{}", "Content-Encoding" => "identity")).body).to eq("{}")
+  it "returns an identity or none body as received" do
+    %w[identity none].each do |coding|
+      expect(described_class.decode(response("{}", "Content-Encoding" => coding)).body).to eq("{}")
+    end
+  end
+
+  it "leaves an error response with an unsupported coding to the caller" do
+    res = Faraday::Response.new(Faraday::Env.from(status: 502, body: "bad gateway",
+                                                  response_headers: Faraday::Utils::Headers.new("Content-Encoding" => "zstd")))
+    expect(described_class.decode(res).body).to eq("bad gateway")
   end
 
   it "decodes an empty br body to an empty body" do

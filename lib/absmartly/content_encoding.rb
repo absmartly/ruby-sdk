@@ -79,6 +79,8 @@ module Absmartly
       return response if content_encoding.empty? || headers["Content-Range"]
 
       decoder = DECODERS[content_encoding.downcase]
+      # An error response keeps its own status and body for the caller.
+      return response if decoder.nil? && !response.success?
       if decoder.nil?
         raise UnsupportedEncodingError,
               "Unsupported Content-Encoding #{content_encoding.inspect}: expected one of br, gzip, deflate or identity"
