@@ -180,13 +180,26 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       expect(server.served).to eq(["br"])
     end
 
-    # A replacement session owns its decoding, as in 1.5.0.
     it "leaves a replacement session's negotiation and decoding to it" do
       server.encoding = "gzip"
       client.session = Faraday.new("") { |f| f.adapter :net_http }
       response = fetch
       expect(server.requests.last["accept-encoding"]).to eq("gzip;q=1.0,deflate;q=0.6,identity;q=0.3")
       expect(response.body).to eq(payload)
+    end
+
+    it "negotiates br again when the original session is assigned back" do
+      original = client.session
+      client.session = Faraday.new("") { |f| f.adapter :net_http }
+      client.session = original
+      fetch
+      expect(server.served).to eq(["br"])
+    end
+
+    it "holds no reference to a replaced session" do
+      client.session = Faraday.new("") { |f| f.adapter :net_http }
+      held = client.instance_variables.map { |name| client.instance_variable_get(name) }
+      expect(held.grep(Faraday::Connection)).to eq([client.session])
     end
 
     it "sends a session-level Accept-Encoding and returns the body undecoded" do

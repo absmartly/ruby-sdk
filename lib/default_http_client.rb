@@ -30,7 +30,9 @@ class DefaultHttpClient < HttpClient
         http.idle_timeout = config.pool_idle_timeout
       end
     end
-    @own_session = @session
+    # Weak, so a session replaced by the caller can still be collected.
+    @own_sessions = ObjectSpace::WeakMap.new
+    @own_sessions[@session] = true
   end
 
   # Timeouts are retried on GET and PUT, as in v1.3.0. Refused connections
@@ -61,7 +63,7 @@ class DefaultHttpClient < HttpClient
   # the session sets an Accept-Encoding; otherwise Net::HTTP negotiates gzip
   # and deflate.
   def get(url, query, headers)
-    unless Absmartly::ContentEncoding.brotli? && @session.equal?(@own_session)
+    unless Absmartly::ContentEncoding.brotli? && @own_sessions.key?(@session)
       return @session.get(url, query, headers)
     end
 
