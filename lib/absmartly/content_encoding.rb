@@ -56,15 +56,6 @@ module Absmartly
       BROTLI
     end
 
-    # Faraday sends a symbol key such as :accept_encoding with dashes.
-    def self.accept_encoding?(*header_sets)
-      header_sets.any? do |headers|
-        !headers.nil? && headers.any? { |key, _| key.to_s.tr("_", "-").casecmp?("accept-encoding") }
-      end
-    end
-
-    # Raised for a response in a coding the context fetch can't decode, so
-    # the fetch fails with that reason instead of an undecoded body.
     class UnsupportedEncodingError < StandardError; end
 
     # Decodes the body in place, br included, and leaves the response headers
@@ -80,7 +71,6 @@ module Absmartly
 
       coding = content_encoding.downcase
       decoder = DECODERS[coding]
-      # An error response keeps its own status and body for the caller.
       return response if decoder.nil? && !response.success?
       if decoder.nil?
         raise UnsupportedEncodingError,
@@ -88,7 +78,11 @@ module Absmartly
       end
 
       body = response.body.to_s
-      response.env.body = decoder.call(body.b).force_encoding(body.encoding)
+      decoded = decoder.call(body.b)
+      # An error body that decodes to nothing keeps the server's status as
+      # its message, so the failure still says what went wrong.
+      decoded = +"HTTP #{response.status}" if decoded.empty? && !body.empty? && !response.success?
+      response.env.body = decoded.force_encoding(body.encoding)
       response
     rescue StandardError => e
       # A br-labelled error page that is not Brotli is returned as received,

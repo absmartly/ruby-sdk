@@ -58,13 +58,17 @@ class DefaultHttpClient < HttpClient
   # `brotli` gem is available and neither the request nor the session sets an
   # Accept-Encoding; otherwise Net::HTTP negotiates gzip and deflate.
   def get(url, query, headers)
-    unless Absmartly::ContentEncoding.brotli? &&
-           !Absmartly::ContentEncoding.accept_encoding?(headers, @session.headers)
-      return @session.get(url, query, headers)
-    end
+    return @session.get(url, query, headers) unless Absmartly::ContentEncoding.brotli?
 
-    headers = (headers || {}).merge("Accept-Encoding" => Absmartly::ContentEncoding::ACCEPT_ENCODING)
-    Absmartly::ContentEncoding.decode(@session.get(url, query, headers))
+    advertised = false
+    response = @session.get(url, query, headers) do |request|
+      # The session's and the caller's headers, merged case-insensitively.
+      unless request.headers.key?("Accept-Encoding")
+        request.headers["Accept-Encoding"] = Absmartly::ContentEncoding::ACCEPT_ENCODING
+        advertised = true
+      end
+    end
+    advertised ? Absmartly::ContentEncoding.decode(response) : response
   end
 
   def put(url, query, headers, body)

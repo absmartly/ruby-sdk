@@ -22,13 +22,14 @@ end
 # when the request advertised it with q > 0, like the harness's context server
 # (context-server/negotiation.py).
 class EncodingTestServer
-  attr_reader :requests, :sent
+  attr_reader :requests, :sent, :served
   attr_accessor :body, :encoding
 
   def initialize
     @server = TCPServer.new("127.0.0.1", 0)
     @requests = []
     @sent = []
+    @served = []
     @body = '{"experiments":[]}'
     @thread = Thread.new { loop { handle(@server.accept) } rescue IOError }
   end
@@ -47,6 +48,7 @@ class EncodingTestServer
     @requests << headers
     coding = encoding || negotiate(headers["accept-encoding"])
     coding = nil if coding == :none
+    @served << (coding || "identity")
     payload = encode(body.b, coding)
     @sent << payload
     client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n")
@@ -120,6 +122,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
 
     it "decodes a br body to the served text" do
       response = fetch
+      expect(server.served).to eq(["br"])
       expect(response.body).to eq(payload)
       expect(response.body.encoding).to eq(Encoding::UTF_8)
       expect(response.headers["Content-Encoding"]).to eq("br")
@@ -128,7 +131,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
 
     it "advertises br and decodes with nil query and headers" do
       response = client.get("#{server.base_url}/context", nil, nil)
-      expect(server.requests.last["accept-encoding"]).to start_with("br;")
+      expect(server.served).to eq(["br"])
       expect(response.body).to eq(payload)
     end
 
@@ -194,7 +197,7 @@ RSpec.describe "DefaultHttpClient context fetch encoding" do
       server.body = JSON.generate(experiments: [])
       context.refresh
       expect(context.treatment("exp_br")).to eq(0)
-      expect(server.requests.map { |r| r["accept-encoding"].start_with?("br") }).to eq([true, true])
+      expect(server.served).to eq(%w[br br])
       context.close
     end
   end
@@ -234,6 +237,16 @@ RSpec.describe Absmartly::ContentEncoding do
   it "ignores bytes after the end of a gzip stream, as Net::HTTP does" do
     res = response(Zlib.gzip("{}") + "JUNK", "Content-Encoding" => "gzip")
     expect(described_class.decode(res).body).to eq("{}")
+  end
+
+  it "keeps the status as the message of an error body that inflates to nothing" do
+    data = Zlib.gzip((1..400).map { |i| %({"n":#{i}}) }.join(","))
+    res = described_class.decode(error_response(data[0, data.bytesize - 3], "gzip"))
+    expect(res.body).to eq("HTTP 503")
+  end
+
+  it "keeps an empty error body empty" do
+    expect(described_class.decode(error_response("", "gzip")).body).to eq("")
   end
 
   it "rejects a truncated gzip stream with an empty body" do
