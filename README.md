@@ -22,7 +22,7 @@ gem install absmartly-sdk -v 1.5.1
 
 ### Brotli-compressed context fetches (optional)
 
-The SDK always fetches the context with gzip. To also accept Brotli (`br`), which is smaller, add the `brotli` gem (0.9.1 or later, Ruby 3.1+) to the application's Gemfile:
+By default the SDK fetches the context with gzip. To also accept Brotli (`br`), which is smaller, add the `brotli` gem (0.9.1 or later, Ruby 3.1+) to the application's Gemfile:
 
 ```ruby
 gem "brotli", ">= 0.9.1"

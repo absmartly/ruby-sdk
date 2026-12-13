@@ -211,6 +211,10 @@ RSpec.describe Absmartly::ContentEncoding do
     expect(described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => "gzip, identity")).body).to eq("{}")
   end
 
+  it "ignores empty members of a list of codings" do
+    expect(described_class.decode(response(Zlib.gzip("{}"), "Content-Encoding" => "gzip, ")).body).to eq("{}")
+  end
+
   it "decodes a deflate (zlib) body as Net::HTTP does" do
     res = response(Zlib::Deflate.deflate("{}"), "Content-Encoding" => "deflate")
     expect(described_class.decode(res).body).to eq("{}")
