@@ -17,6 +17,9 @@ group :test do
   gem "rspec", "~> 3.5"
   # Specs use OpenStruct doubles; ostruct is no longer a default gem from Ruby 3.5/4.0.
   gem "ostruct"
+  # The optional br decoder for the context fetch. Its CVE-2026-111497-fixed
+  # releases (>= 0.9.1) need Ruby 3.1, so older Rubies run without it.
+  gem "brotli", ">= 0.9.1", install_if: -> { RUBY_ENGINE == "ruby" && RUBY_VERSION >= "3.1" }
 end
 
 group :develop do

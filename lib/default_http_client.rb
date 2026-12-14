@@ -5,6 +5,7 @@ require "faraday/net_http_persistent"
 require "faraday/retry"
 require "uri"
 require_relative "http_client"
+require_relative "absmartly/content_encoding"
 
 class DefaultHttpClient < HttpClient
   RETRY_METHODS = %i[get put].freeze
@@ -29,6 +30,11 @@ class DefaultHttpClient < HttpClient
         http.idle_timeout = config.pool_idle_timeout
       end
     end
+    return unless Absmartly::ContentEncoding.brotli?
+
+    # Weak, so a session replaced by the caller can still be collected.
+    @own_sessions = ObjectSpace::WeakMap.new
+    @own_sessions[@session] = true
   end
 
   # Timeouts are retried on GET and PUT, as in v1.3.0. Refused connections
@@ -53,8 +59,25 @@ class DefaultHttpClient < HttpClient
   # def context_data
   # end
 
+  # Advertises br, and decodes the body itself, only when the optional
+  # `brotli` gem is available, the session is the one this client created (a
+  # replacement session owns its own decoding) and neither the request nor
+  # the session sets an Accept-Encoding; otherwise Net::HTTP negotiates gzip
+  # and deflate.
   def get(url, query, headers)
-    @session.get(url, query, headers)
+    # The ownership map exists only when the constructor found brotli; a
+    # client built without it (a subclass that skips super) negotiates as in
+    # 1.5.0.
+    return @session.get(url, query, headers) unless @own_sessions&.key?(@session)
+
+    advertised = false
+    response = @session.get(url, query, headers) do |request|
+      unless request.headers.keys.any? { |key| key.casecmp?("Accept-Encoding") }
+        request.headers["Accept-Encoding"] = Absmartly::ContentEncoding::ACCEPT_ENCODING
+        advertised = true
+      end
+    end
+    advertised ? Absmartly::ContentEncoding.decode(response) : response
   end
 
   def put(url, query, headers, body)
