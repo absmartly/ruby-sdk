@@ -1,4 +1,4 @@
-## [1.5.1] - Unreleased
+## [1.5.1] - 2026-12-14
 
 A patch release of 1.5.0: no existing class, method signature or return value changes, and nothing changes unless the application installs the optional `brotli` gem.
 
