@@ -821,7 +821,7 @@ class Context
     # Removes one delivered (or, for close, dropped) request's queued events;
     # the rest stay queued for the next attempt.
     def remove_delivered((exposures, _, achievements, _), members)
-      @deferred_events&.subtract(members)
+      members.each { |item| @deferred_events.delete(item) } if @deferred_events
       sent = Set.new.compare_by_identity.merge(members)
       @queue_mutex.synchronize do
         if @exposures.equal?(exposures)
@@ -931,11 +931,12 @@ class Context
       oversized = nil
       remote_failure = nil
       remaining = 32
-      each_publish_batch(requests, batched, switchback_exposures) do |event, queued, metadata_too_large|
+      @publish_round = (@publish_round || 0) + 1 if batched
+      each_publish_batch(requests, batched, switchback_exposures, sent) do |event, queued, metadata_too_large, reserved|
         if remote_failure
-          if remaining.zero?
-            return stop_after_rejections(remote_failure, sent, requests, drop_rejected, switchback_exposures)
-          end
+          next :discard if drop_rejected && reserved && remaining <= reserved
+          return [remote_failure, drop_rejected ? nil : remote_failure] if remaining.zero?
+
           remaining -= 1
         end
         response = NO_RESPONSE
@@ -989,11 +990,15 @@ class Context
             publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, response)
           else
             oversized = response
-            (@deferred_events ||= Set.new.compare_by_identity).merge(queued)
+            @deferred_events ||= {}.compare_by_identity
+            queued.each { |item| @deferred_events[item] = @publish_round }
           end
           rejected += 1 unless response.local
           if rejected >= 2
-            return stop_after_rejections(response, sent, requests, drop_rejected, switchback_exposures)
+            return [response, response] unless drop_rejected
+
+            rejected = 0
+            next :discard
           end
 
           next
@@ -1027,15 +1032,6 @@ class Context
         client.serializer.instance_of?(DefaultContextEventSerializer) && client.serializer.method(:serialize).owner == DefaultContextEventSerializer
     end
 
-    def stop_after_rejections(error, sent, requests, drop_rejected, switchbacks)
-      return [error, error] unless drop_rejected
-
-      Thread.handle_interrupt(DEFER_INTERRUPTS) { remove_delivered(sent, requests.flat_map(&:last)) }
-      failure = Absmartly::PublishError.new("Dropped the remaining publish snapshot after repeated collector rejections")
-      publish_notification(switchbacks, ContextEventLogger::EVENT_TYPE::ERROR, failure)
-      [error, nil]
-    end
-
     def publish_notification(switchbacks, type, data)
       return notify_delivery(type, data) if switchbacks
       return log_error(data) if type == ContextEventLogger::EVENT_TYPE::ERROR
@@ -1046,30 +1042,41 @@ class Context
     def ordered_events(requests)
       return requests.map(&:first) if @deferred_events.nil? || @deferred_events.empty?
 
-      fresh = []
-      deferred = []
+      groups = Hash.new { |hash, round| hash[round] = [] }
       requests.each do |event, _|
-        first = event.dup
-        later = event.dup
-        first.exposures, later.exposures = Array(event.exposures).partition { |item| !@deferred_events.include?(item) }
-        first.goals, later.goals = Array(event.goals).partition { |item| !@deferred_events.include?(item) }
-        fresh << first unless first.exposures.empty? && first.goals.empty?
-        deferred << later unless later.exposures.empty? && later.goals.empty?
+        exposures = Array(event.exposures).group_by { |item| @deferred_events.fetch(item, 0) }
+        goals = Array(event.goals).group_by { |item| @deferred_events.fetch(item, 0) }
+        (exposures.keys | goals.keys).each do |round|
+          group = event.dup
+          group.exposures = exposures[round]
+          group.goals = goals[round]
+          groups[round] << group
+        end
       end
-      fresh + deferred
+      groups.keys.sort.flat_map { |round| groups[round] }
     end
 
-    def each_publish_batch(requests, batched, switchbacks)
+    def each_publish_batch(requests, batched, switchbacks, sent)
       unless batched
         requests.each { |event, queued| yield event, queued }
         return
       end
 
       planning = true
-      ordered_events(requests).each do |event|
+      groups = ordered_events(requests)
+      groups.each_with_index do |event, index|
+        reserved = nil
         @event_handler.client.serializer.each_batch(event) do |batch, metadata_too_large|
           planning = false
-          action = yield batch, Array(batch.exposures) + Array(batch.goals), metadata_too_large
+          action = yield batch, Array(batch.exposures) + Array(batch.goals), metadata_too_large, reserved
+          if action == :discard
+            members = Array(event.exposures) + Array(event.goals)
+            Thread.handle_interrupt(DEFER_INTERRUPTS) { remove_delivered(sent, members) }
+            failure = Absmartly::PublishError.new("Dropped the remaining publish snapshot after repeated collector rejections")
+            publish_notification(switchbacks, ContextEventLogger::EVENT_TYPE::ERROR, failure)
+            break
+          end
+          reserved = groups.size - index - 1
           planning = true
           action
         end

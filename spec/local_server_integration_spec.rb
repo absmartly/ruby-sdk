@@ -225,14 +225,29 @@ RSpec.describe "Local server integration (real HTTP)" do
         put.call(*args)
       end
       context.treatment("bad1")
+      context.treatment("bad2")
       context.treatment("ok1")
-      context.track("bad2")
       context.track("ok2")
       context.publish
       context.treatment("late1")
       context.track("late2")
       context.publish
-      expect(delivered).to eq(%w[ok1 ok2 late1 late2])
+      expect(delivered).to eq(%w[ok1 late1 ok2 late2])
+      expect(context.pending_count).to eq(2)
+    end
+
+    it "retries previously rejected goals after the server limit recovers" do
+      limit = 100
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.bytesize > limit ? 413 : 200
+        put.call(*args)
+      end
+      2.times { |i| context.track("large#{i}", { payload: "x" * 1500 }) }
+      3.times { |i| context.track("small#{i}") }
+      4.times { context.publish }
+      expect(context.pending_count).to eq(5)
+      limit = 1024
+      4.times { context.publish }
       expect(context.pending_count).to eq(2)
     end
 
@@ -263,6 +278,35 @@ RSpec.describe "Local server integration (real HTTP)" do
       context.publish
       expect(context.pending_count).to eq(0)
       expect(puts_sent.size).to be < 30
+    end
+
+    { rejection: 0, attempt: 1 }.each do |reason, max_goals|
+      it "delivers a separate switchback exposure when close reaches the #{reason} limit" do
+        fixed = 1_767_225_600_010
+        server.context_body = JSON.generate(experiments: [{
+          id: 1, name: "exp_sb", unitType: "user_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
+          variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
+          trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "web" }],
+          randomizationType: "switchback", switchbackClusters: { user_id: "city" },
+          switchbackStartAt: fixed - 10, switchbackPeriodMs: 3_600_000
+        }])
+        allow(Process).to receive(:clock_gettime).and_call_original
+        allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond).and_return(fixed)
+        allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+          goals = JSON.parse(args.last).fetch("goals", [])
+          server.put_status = goals.size > max_goals ? 413 : 200
+          put.call(*args)
+        end
+        context.set_attribute("city", "Lisboa")
+        context.treatment("exp_sb")
+        context.set_attribute("city", "Faro")
+        100.times { |i| context.track(i.to_s) }
+        context.close
+        expect(context.closed?).to be(true)
+        expect(puts_sent.size).to be <= 33
+        expect(puts_sent.size).to eq(33) if max_goals == 1
+        expect(JSON.parse(puts_sent.last).dig("exposures", 0, "name")).to eq("exp_sb")
+      end
     end
 
     it "logs a rejected final snapshot and closes even when every PUT gets a 413" do
