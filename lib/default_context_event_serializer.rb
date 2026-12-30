@@ -40,7 +40,7 @@ class DefaultContextEventSerializer < ContextEventSerializer
       bytes = base
       while finish < total && finish - start < batch_limit
         is_exposure = finish < exposures.size
-        encoded[finish - start] ||= (is_exposure ? exposure(exposures[finish]) : goal(goals[finish - exposures.size])).to_json(max_nesting: 98)
+        encoded[finish - start] ||= encode_at_request_depth(is_exposure ? exposure(exposures[finish]) : goal(goals[finish - exposures.size]))
         separator = finish == start || finish == exposures.size ? (is_exposure ? ',"exposures":[]' : ',"goals":[]') : ","
         size = bytes + separator.bytesize + encoded[finish - start].bytesize
         size -= 1 if finish == start && base == 2
@@ -74,6 +74,10 @@ class DefaultContextEventSerializer < ContextEventSerializer
   end
 
   private
+    def encode_at_request_depth(item)
+      [[item]].to_json[2...-2]
+    end
+
     def fields(event)
       units = event.units.nil? ? [] : event.units.map do |unit|
         {

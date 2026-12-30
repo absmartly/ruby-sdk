@@ -1046,11 +1046,14 @@ class Context
       end
 
       oldest = @deferred_events.values.min
-      priority = ->(item) { [@deferred_events.fetch(item, 0), oldest + 1].min }
+      by_round = ->(items) do
+        ordered = Array(items).group_by { |item| @deferred_events.fetch(item, 0) }.sort.flat_map(&:last)
+        ordered.group_by { |item| [@deferred_events.fetch(item, 0), oldest + 1].min }
+      end
       groups = Hash.new { |hash, round| hash[round] = [] }
       requests.each do |event, _|
-        exposures = Array(event.exposures).group_by(&priority)
-        goals = Array(event.goals).group_by(&priority)
+        exposures = by_round.call(event.exposures)
+        goals = by_round.call(event.goals)
         (exposures.keys | goals.keys).each do |round|
           group = event.dup
           group.exposures = exposures[round]

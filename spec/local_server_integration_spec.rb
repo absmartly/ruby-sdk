@@ -236,6 +236,18 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(context.pending_count).to eq(2)
     end
 
+    it "preserves the JSON generator options and nesting depth for goal properties" do
+      payload = Object.new
+      payload.define_singleton_method(:to_json) do |state|
+        [state.max_nesting, state.depth].to_json(state)
+      end
+      properties = { payload: payload }
+      expected = JSON.parse({ goals: [{ properties: properties }] }.to_json)
+      context.track("first", properties)
+      context.publish
+      expect(JSON.parse(puts_sent.first).dig("goals", 0, "properties")).to eq(expected.dig("goals", 0, "properties"))
+    end
+
     it "uses the original serialized properties when splitting a rejected batch" do
       payload = Object.new
       calls = 0
@@ -358,6 +370,15 @@ RSpec.describe "Local server integration (real HTTP)" do
       context.set_attribute("city", "Faro")
     end
 
+    it "finishes closing when every separate switchback request is rejected" do
+      queue_switchbacks(70)
+      server.put_status = 413
+      context.close
+      expect(context.closed?).to be(true)
+      expect(context.pending_count).to eq(0)
+      expect(puts_sent.size).to eq(70)
+    end
+
     it "attempts every independent switchback request on close after a rejected goal" do
       queue_switchbacks(40)
       allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
@@ -429,6 +450,26 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(names.size).to be <= 3
       expect(names.flatten).to match_array((0...100).map(&:to_s))
       expect(context.pending_count).to eq(0)
+    end
+
+    it "keeps new rejections behind older events when merging retries" do
+      allow(sdk.client.http_client).to receive(:put).and_return(Faraday::Response.new(status: 413, body: "collector rejected"))
+      context.track("bad1")
+      context.track("bad2")
+      context.track("initial")
+      context.publish
+      100.times do |i|
+        context.track(i.to_s)
+        context.publish
+      end
+      expect(context.pending_count).to eq(103)
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.include?("bad") ? 413 : 200
+        put.call(*args)
+      end
+      3.times { context.publish }
+      expect(context.pending_count).to eq(2)
+      expect(names.reject { |batch| batch.any? { |name| name.start_with?("bad") } }.flatten).to match_array(["initial"] + (0...100).map(&:to_s))
     end
 
     it "closes within the same retry budget even after many rounds of rejections" do
