@@ -377,6 +377,7 @@ RSpec.describe "Local server integration (real HTTP)" do
           context.publish
           requests = puts_sent.drop(before).map { |body| JSON.parse(body) }
           expect(requests.size).to be <= 33
+          expect(requests.size).to eq(33) if round == 1 && rejects < 2
           if round.zero?
             expect(requests.first.fetch("exposures").map { |item| item["name"] }).to eq(exposures)
             expect(requests.first.dig("goals", 0, "name")).to eq("waiting")
@@ -400,6 +401,36 @@ RSpec.describe "Local server integration (real HTTP)" do
         data = JSON.parse(args.last)
         server.put_status = Array(data["exposures"]).size + Array(data["goals"]).size > 1 ? 413 : 200
         put.call(*args)
+      end
+    end
+
+    %i[close finalize].product([false, true]).each do |method, mixed|
+      it "keeps ordinary successes out of the recovery budget on #{method} with #{mixed ? 'a priority goal' : 'goals only'}" do
+        88.times { |i| context.set_unit("unit#{i}", i.to_s) }
+        100.times { |i| context.track(i.to_s) }
+        accept_only_single_events
+        expect(context.publish).to be_a(Client::PublishTooLarge)
+        expect(puts_sent.size).to eq(33)
+        accepted = names.select { |batch| batch.size == 1 }.flatten
+        total = accepted.size + 32 * 100 + 2
+        (100...total).each { |i| context.track(i.to_s) }
+        context.treatment("exposure") if mixed
+
+        sizes = []
+        allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+          data = JSON.parse(args.last)
+          batch = %w[exposures goals].flat_map { |key| data.fetch(key, []).map { |item| item["name"] } }
+          sizes << batch.size
+          server.put_status = batch.size == 2 ? 413 : 200
+          accepted.concat(batch) if server.put_status == 200
+          put.call(*args)
+        end
+        context.public_send(method)
+        expect(sizes).to eq((mixed ? [1] : []) + [100] * 32 + [2, 1, 1])
+        expected = (0...total).map(&:to_s)
+        expect(accepted).to match_array(mixed ? expected + ["exposure"] : expected)
+        expect(context.pending_count).to eq(0)
+        expect(context.closed?).to be(true)
       end
     end
 

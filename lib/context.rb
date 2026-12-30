@@ -906,8 +906,7 @@ class Context
       # [request, its queued events], the events captured before the publisher
       # sees (and may change) the request.
       requests = []
-      resuming = batched && @goal_turn
-      if resuming && !batch_exposures.empty?
+      if batched && @goal_turn && !batch_exposures.empty?
         index = achievements.index { |goal| !@deferred_events&.key?(goal) }
         if index
           priority = achievements.delete_at(index)
@@ -956,7 +955,8 @@ class Context
 
           remaining -= 1 if remaining.positive?
         end
-        @goal_turn = false if priority && queued.first.equal?(priority)
+        priority_request = priority && queued.first.equal?(priority)
+        @goal_turn = false if priority_request
         response = NO_RESPONSE
         failed = NO_RESPONSE
         # Set by publish_failed? in the expression that calls the response's
@@ -1030,7 +1030,7 @@ class Context
         if failed
           publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, failure)
         else
-          remaining -= 1 if resuming && !remote_failure && remaining.positive?
+          remaining -= 1 if priority_request && !remote_failure
           publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::PUBLISH, event)
           if rejected.positive?
             rejected = 0
