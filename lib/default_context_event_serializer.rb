@@ -47,6 +47,8 @@ class DefaultContextEventSerializer < ContextEventSerializer
     metadata = event.dup
     metadata.exposures = metadata.goals = nil
     base = (serialize(metadata) || "{}").bytesize
+    return yield(event, true) if base >= MAX_BYTES
+
     start = 0
     while start < total
       finish = start
@@ -69,6 +71,8 @@ class DefaultContextEventSerializer < ContextEventSerializer
         next
       when :reset
         batch_limit = limit
+      when :grow
+        batch_limit = [limit, batch_limit * 2].min
       end
       start = finish
     end

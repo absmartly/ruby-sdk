@@ -194,8 +194,101 @@ RSpec.describe "Local server integration (real HTTP)" do
       server.put_status = 413
       %w[c d e].each { |goal| context.track(goal) }
       context.publish
-      expect(names.drop(3)).to eq([%w[a c d e], %w[a c], %w[a], %w[c]])
+      expect(names.drop(3)).to eq([%w[c d e], %w[c d], %w[c], %w[d]])
       expect(context.pending_count).to eq(4)
+    end
+
+    it "publishes fresh goals before retrying two adjacent permanent rejections" do
+      %w[bad1 bad2 good1 good2].each { |goal| context.track(goal) }
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.include?("bad") ? 413 : 200
+        put.call(*args)
+      end
+      context.publish
+      context.track("late")
+      expect(context.publish).to be_a(Absmartly::PublishError)
+      expect(names.reject { |batch| batch.any? { |name| name.start_with?("bad") } }).to eq([%w[good1 good2 late]])
+      expect(context.pending_count).to eq(2)
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      server.put_status = 200
+      context.finalize
+      expect(names.last).to eq(%w[bad1 bad2])
+    end
+
+    it "bounds attempts when the collector only accepts single goals and retries the remainder" do
+      100.times { |i| context.track(i.to_s) }
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = JSON.parse(args.last).fetch("goals").size > 1 ? 413 : 200
+        put.call(*args)
+      end
+      expect(context.publish).to be_a(Absmartly::PublishError)
+      expect(names.size).to eq(33)
+      sent = names.select { |batch| batch.size == 1 }.flatten
+      expect(context.pending_count).to eq(100 - sent.size)
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      server.put_status = 200
+      context.publish
+      expect(sent + names.last).to eq((0...100).map(&:to_s))
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "grows batches again when small goals follow two large ones" do
+      2.times { |i| context.track("big#{i}", { payload: "x" * 600_000 }) }
+      1000.times { |i| context.track(i.to_s) }
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.bytesize > 1024 * 1024 ? 413 : 200
+        put.call(*args)
+      end
+      context.publish
+      expect(context.pending_count).to eq(0)
+      expect(puts_sent.size).to be < 30
+    end
+
+    it "logs a rejected final snapshot and closes even when every PUT gets a 413" do
+      server.put_status = 413
+      errors = []
+      sdk.context_event_logger = Class.new(ContextEventLogger) do
+        define_method(:handle_event) { |event, data| errors << data if event == ContextEventLogger::EVENT_TYPE::ERROR }
+      end.new
+      20.times { |i| context.track(i.to_s) }
+      context.close
+      expect(errors.last).to include("remaining publish snapshot")
+      expect(context.closed?).to be(true)
+      expect(context.pending_count).to eq(0)
+      expect(puts_sent.size).to be <= 33
+    end
+
+    it "allows a custom publisher to forward a multi-goal request above the target" do
+      sdk.context_event_handler = Class.new(DefaultContextEventHandler).new(sdk.client)
+      2.times { |i| context.track(i.to_s, { payload: "x" * (4750 * 1024) }) }
+      context.publish
+      expect(names).to eq([%w[0 1]])
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "logs a serialization error exactly once and leaves the queue intact" do
+      errors = []
+      sdk.context_event_logger = Class.new(ContextEventLogger) do
+        define_method(:handle_event) { |event, data| errors << data if event == ContextEventLogger::EVENT_TYPE::ERROR }
+      end.new
+      context.track("invalid", { value: Float::NAN })
+      expect { context.publish }.to raise_error(JSON::GeneratorError)
+      expect(errors.size).to eq(1)
+      expect(context.pending_count).to eq(1)
+    end
+
+    it "ignores a logger timeout after ordinary delivery and close" do
+      sdk.context_event_logger = Class.new(ContextEventLogger) do
+        def handle_event(event, data)
+          raise Timeout::Error if event == ContextEventLogger::EVENT_TYPE::PUBLISH
+        end
+      end.new
+      context.track("a")
+      context.publish
+      context.track("b")
+      context.close
+      expect(context.closed?).to be(true)
+      expect(names).to eq([%w[a], %w[b]])
     end
   end
 

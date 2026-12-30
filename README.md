@@ -408,11 +408,13 @@ Sometimes it is necessary to ensure all events have been published to the ABsmar
 context.publish
 ```
 
+The default publisher sends pending goals and exposures in sequence. Each request targets 9 MiB of encoded JSON and 9,000 messages after counting one message per unit per event. A single event can use up to 10 MiB. The SDK splits a request on HTTP 413 and makes at most 32 more attempts in that flush. Two consecutive single-event rejections stop recovery sooner. The next publish tries fresh events before the rejected ones. Successful batches leave the queue immediately, so retrying after a later failure sends only unconfirmed events.
+
 ### Finalizing
 
 The `close` method will ensure all events have been published to the ABsmartly collector, like `publish`, and will also "seal" the context, throwing an error if any method that could generate an event is called.
 
-If the collector rejects the final publish, `close` logs an `"error"` event, drops that batch and still seals the context, as in v1.3.0. Events tracked while that request was in flight are not part of the rejected batch, so `close` sends them before sealing.
+If the collector rejects the final publish, `close` logs an `"error"` event, drops that batch and still seals the context, as in v1.3.0. If the retry limit is reached, `close` logs and drops the remaining snapshot. Use `finalize` to keep rejected events for retry. Events tracked while that request was in flight are not part of the rejected batch, so `close` sends them before sealing.
 
 ```ruby
 context.close
@@ -486,7 +488,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Error`     | `Context` receives an error                             | Error object thrown                          |
 | `Ready`     | `Context` turns ready                                   | ContextData used to initialize the context   |
 | `Refresh`   | `Context.refresh()` method succeeds                     | ContextData used to refresh the context      |
-| `Publish`   | Each request a publish delivers (one per `publish()`, or one per request when a switchback exposure is sent in a request of its own; a later request in the same call can still fail) | PublishEvent sent to the collector |
+| `Publish`   | Each request a publish delivers (a later request in the same call can still fail) | PublishEvent sent to the collector |
 | `Exposure`  | `Context.treatment()` method succeeds on first exposure | Exposure data enqueued for publishing        |
 | `Goal`      | `Context.track()` method succeeds                       | GoalAchievement enqueued for publishing      |
 | `Close`     | `Context.close()` method succeeds the first time        | `nil`                                        |
