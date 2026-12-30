@@ -215,6 +215,27 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(names.last).to eq(%w[bad1 bad2])
     end
 
+    it "sends new exposures and goals past retained rejections of both kinds" do
+      delivered = []
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        data = JSON.parse(args.last)
+        batch = %w[exposures goals].flat_map { |key| data.fetch(key, []).map { |item| item["name"] } }
+        server.put_status = batch.any? { |name| name.start_with?("bad") } ? 413 : 200
+        delivered.concat(batch) if server.put_status == 200
+        put.call(*args)
+      end
+      context.treatment("bad1")
+      context.treatment("ok1")
+      context.track("bad2")
+      context.track("ok2")
+      context.publish
+      context.treatment("late1")
+      context.track("late2")
+      context.publish
+      expect(delivered).to eq(%w[ok1 ok2 late1 late2])
+      expect(context.pending_count).to eq(2)
+    end
+
     it "bounds attempts when the collector only accepts single goals and retries the remainder" do
       100.times { |i| context.track(i.to_s) }
       allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
