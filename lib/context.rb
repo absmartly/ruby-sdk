@@ -732,7 +732,8 @@ class Context
           end
 
           event = nil
-          if switchback_exposures.nil?
+          batched = default_publisher?
+          if switchback_exposures.nil? && !batched
             event = publish_event(now_millis, @units, @attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
@@ -744,15 +745,15 @@ class Context
             end
           else
             response, failure = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
-                                                         drop_rejected)
+                                                         drop_rejected, batched)
           end
 
-          if switchback_exposures && failure
+          if event.nil? && failure
             # Rejected, already classified (once) by the helper; its events stay
             # queued. A caller's deadline in the logger reaches the caller.
-            notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
+            publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, failure)
             sealing ? [response, true, failure] : response
-          elsif switchback_exposures.nil? && (failed = publish_failed?(response))
+          elsif event && (failed = publish_failed?(response))
             failure = publish_failure(response, failed)
             log_error(failure)
             remove_published(sent) if drop_rejected
@@ -799,6 +800,7 @@ class Context
       @queue_mutex.synchronize do
         @exposures = []
         @achievements = []
+        @deferred_events&.clear
         @switchbacks.exposures = nil unless @switchbacks.nil?
         @pending_count = 0
       end
@@ -810,15 +812,21 @@ class Context
     # already gone and the new queue holds only newer events).
     def remove_published((exposures, exposure_count, achievements, achievement_count))
       @queue_mutex.synchronize do
-        @exposures.shift(exposure_count) if @exposures.equal?(exposures)
-        @achievements.shift(achievement_count) if @achievements.equal?(achievements)
+        remove_prefix(exposures, exposure_count) if @exposures.equal?(exposures)
+        remove_prefix(achievements, achievement_count) if @achievements.equal?(achievements)
         @pending_count = @exposures.size + @achievements.size
       end
+    end
+
+    def remove_prefix(queue, count)
+      removed = queue.shift(count)
+      removed.each { |item| @deferred_events.delete(item) } if @deferred_events
     end
 
     # Removes one delivered (or, for close, dropped) request's queued events;
     # the rest stay queued for the next attempt.
     def remove_delivered((exposures, _, achievements, _), members)
+      members.each { |item| @deferred_events.delete(item) } if @deferred_events
       sent = Set.new.compare_by_identity.merge(members)
       @queue_mutex.synchronize do
         if @exposures.equal?(exposures)
@@ -884,7 +892,7 @@ class Context
     # nil unless a rejected request stopped the call. An exposure whose served
     # cluster can't be rebuilt is dropped and logged, never sent with another
     # cluster.
-    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
+    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected, batched)
       published_at = now_millis
       response = nil
       # The batch body is the one the exposures are checked against, so a
@@ -893,11 +901,21 @@ class Context
       # Java and JavaScript SDKs publish them.
       units = @units.dup
       attributes = @attributes.dup
-      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
+      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes) if switchback_exposures
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       # [request, its queued events], the events captured before the publisher
       # sees (and may change) the request.
       requests = []
+      if batched && @goal_turn
+        index = achievements.index { |goal| !@deferred_events&.key?(goal) }
+        if index && batch_exposures.empty?
+          waiting = achievements[index]
+        elsif index
+          priority = achievements.delete_at(index)
+          requests << [publish_event(published_at, units, attributes, [], [priority]), [priority]]
+        end
+      end
+      @goal_turn = false unless priority || waiting
       unless batch_exposures.empty? && achievements.empty?
         requests << [publish_event(published_at, units, attributes, batch_exposures, achievements),
                      batch_exposures + achievements]
@@ -924,28 +942,52 @@ class Context
       # Nothing else to send; the dropped exposures are already dequeued.
       return [nil, nil] if requests.empty?
 
-      requests.each do |event, queued|
+      rejected = 0
+      oversized = nil
+      remote_failure = nil
+      remaining = 32
+      @publish_round = (@publish_round || 0) + 1 if batched
+      each_publish_batch(requests, batched, switchback_exposures, sent) do |event, queued, metadata_too_large, reserved, wire|
+        if remote_failure
+          next :discard if drop_rejected && reserved && remaining <= reserved
+          if remaining.zero? && !drop_rejected
+            @goal_turn = true
+            return [remote_failure, remote_failure]
+          end
+
+          remaining -= 1 if remaining.positive?
+        end
+        priority_request = priority && queued.first.equal?(priority)
+        @goal_turn = false if priority_request
         response = NO_RESPONSE
         failed = NO_RESPONSE
         # Set by publish_failed? in the expression that calls the response's
         # own success? or exception, so it is true only once one of them ran.
         inspection = [false]
         recorded = false
+        split = false
         begin
           begin
-            response = @event_handler.publish(self, event)
+            response = if metadata_too_large
+              Client::PublishTooLarge.new("Publish metadata exceeds the collector size limit", true)
+            elsif batched
+              @event_handler.client.publish_batch(event, wire)
+            else
+              @event_handler.publish(self, event)
+            end
           rescue StandardError => e
-            notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, e)
+            publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, e)
             raise
           end
           # Predicates run under the caller's mask. Once one has started, a
           # raise leaves this request unclassified, not checked a second time.
           # The verdict is recorded in the statement that classifies, so a
           # cancellation right after it still has it for the ensure to apply.
+          split = batched && response.is_a?(Client::PublishTooLarge) && queued.size > 1 && !metadata_too_large
           failed = publish_failed?(response, inspection)
           failure = publish_failure(response, failed) if failed
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
-            remove_delivered(sent, queued) if !failed || drop_rejected
+            remove_delivered(sent, queued) if !failed || (drop_rejected && !split)
             recorded = true
           end
         ensure
@@ -954,10 +996,32 @@ class Context
           # cancellation lands between inspection and the queue transition.
           failed = publish_failed?(response, inspection) unless response.equal?(NO_RESPONSE) || inspection[0]
           unless recorded || failed.equal?(NO_RESPONSE)
+            split = batched && response.is_a?(Client::PublishTooLarge) && queued.size > 1 && !metadata_too_large
             Thread.handle_interrupt(DEFER_INTERRUPTS) do
-              remove_delivered(sent, queued) if !failed || drop_rejected
+              remove_delivered(sent, queued) if !failed || (drop_rejected && !split)
             end
           end
+        end
+        if batched && response.is_a?(Client::PublishTooLarge)
+          remote_failure = response unless response.local
+          next :split if split
+
+          if drop_rejected
+            publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, response)
+          else
+            oversized = response
+            @deferred_events ||= {}.compare_by_identity
+            queued.each { |item| @deferred_events[item] = @publish_round }
+          end
+          rejected += 1 unless response.local
+          if rejected >= 2
+            return [response, response] unless drop_rejected
+
+            rejected = 0
+            next :discard
+          end
+
+          next
         end
         return [response, failure] if failed && !drop_rejected
 
@@ -966,12 +1030,95 @@ class Context
         # later request is sent; a logger that fails is still ignored, as on
         # the ordinary path.
         if failed
-          notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
+          publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, failure)
         else
-          notify_delivery(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+          @goal_turn = false if waiting && queued.first.equal?(waiting)
+          remaining -= 1 if priority_request && !remote_failure && !drop_rejected
+          publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+          if rejected.positive?
+            rejected = 0
+            next :reset
+          end
+        end
+        :grow
+      end
+      [oversized || response, oversized]
+    end
+
+    def default_publisher?
+      return false unless defined?(Client) && defined?(DefaultContextEventHandler)
+      return false unless @event_handler.instance_of?(DefaultContextEventHandler) && @event_handler.method(:publish).owner == DefaultContextEventHandler
+
+      client = @event_handler.client
+      client.instance_of?(Client) && client.method(:publish).owner == Client &&
+        client.serializer.instance_of?(DefaultContextEventSerializer) && client.serializer.method(:serialize).owner == DefaultContextEventSerializer
+    end
+
+    def publish_notification(switchbacks, type, data)
+      return notify_delivery(type, data) if switchbacks
+      return log_error(data) if type == ContextEventLogger::EVENT_TYPE::ERROR
+
+      log_event(type, data)
+    end
+
+    def ordered_events(requests)
+      if @deferred_events.nil? || @deferred_events.empty?
+        @retry_first = false
+        return requests.map(&:first)
+      end
+
+      oldest = @deferred_events.values.min
+      by_round = ->(items) do
+        ordered = Array(items).group_by { |item| @deferred_events.fetch(item, 0) }.sort.flat_map(&:last)
+        ordered.group_by { |item| [@deferred_events.fetch(item, 0), oldest + 1].min }
+      end
+      groups = Hash.new { |hash, round| hash[round] = [] }
+      requests.each do |event, _|
+        exposures = by_round.call(event.exposures)
+        goals = by_round.call(event.goals)
+        (exposures.keys | goals.keys).each do |round|
+          group = event.dup
+          group.exposures = exposures[round]
+          group.goals = goals[round]
+          groups[round] << group
         end
       end
-      [response, nil]
+      rounds = groups.keys.sort
+      mixed = rounds.first == 0 && rounds.size > 1
+      rounds[0], rounds[1] = rounds[1], rounds[0] if mixed && @retry_first
+      @retry_first = mixed && !@retry_first
+      rounds.flat_map { |round| groups[round] }
+    end
+
+    def each_publish_batch(requests, batched, switchbacks, sent)
+      unless batched
+        requests.each { |event, queued| yield event, queued }
+        return
+      end
+
+      planning = true
+      groups = ordered_events(requests)
+      groups.each_with_index do |event, index|
+        reserved = nil
+        @event_handler.client.serializer.each_batch(event, method(:now_millis)) do |batch, metadata_too_large, wire|
+          planning = false
+          action = yield batch, Array(batch.exposures) + Array(batch.goals), metadata_too_large, reserved, wire
+          if action == :discard
+            members = Array(event.exposures) + Array(event.goals)
+            Thread.handle_interrupt(DEFER_INTERRUPTS) { remove_delivered(sent, members) }
+            failure = Absmartly::PublishError.new("Dropped the remaining publish snapshot after repeated collector rejections")
+            publish_notification(switchbacks, ContextEventLogger::EVENT_TYPE::ERROR, failure)
+            planning = true
+            break
+          end
+          reserved = groups.size - index - 1
+          planning = true
+          action
+        end
+      end
+    rescue StandardError => e
+      publish_notification(switchbacks, ContextEventLogger::EVENT_TYPE::ERROR, e) if planning
+      raise
     end
 
     # A switchback publish's notification (a delivered or rejected request, a

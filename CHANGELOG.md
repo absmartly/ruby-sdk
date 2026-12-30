@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed
+
+- A queue retained through an outage can now drain in several requests. The default publisher splits oversized batches, logs each successful delivery and retries only unconfirmed events. Custom publishers keep their existing request format.
+
 ## [1.5.1] - 2026-12-14
 
 A patch release of 1.5.0: no existing class, method signature or return value changes, and nothing changes unless the application installs the optional `brotli` gem.

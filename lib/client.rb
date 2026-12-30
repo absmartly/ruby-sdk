@@ -92,18 +92,25 @@ class Client
     result
   end
 
-  def publish(event)
-    content = @serializer.serialize(event)
-    response = @http_client.put(@url, nil, @headers, content)
+  class PublishTooLarge < Absmartly::PublishError
+    attr_reader :local
 
-    unless response.success?
-      # A routine collector rejection must stay catchable with a normal
-      # `rescue StandardError` when close/finalize raises it, so use a
-      # StandardError subclass rather than Ruby's base Exception.
-      return Absmartly::PublishError.new(response.body)
+    def initialize(message, local = false)
+      @local = local
+      super(message)
     end
+  end
 
-    response
+  def publish(event)
+    send_publish(@serializer.serialize(event), false)
+  end
+
+  def publish_batch(event, content)
+    count = Array(event.exposures).size + Array(event.goals).size
+    limit = count == 1 ? DefaultContextEventSerializer::MAX_BYTES : DefaultContextEventSerializer::TARGET_BYTES
+    return PublishTooLarge.new("Publish event exceeds the collector size limit", true) if content.bytesize > limit
+
+    send_publish(content, true)
   end
 
   def close
@@ -119,6 +126,18 @@ class Client
   end
 
   private
+    def send_publish(content, batched)
+      response = @http_client.put(@url, nil, @headers, content)
+
+      unless response.success?
+        return PublishTooLarge.new(response.body) if batched && response.respond_to?(:status) && response.status == 413
+
+        return Absmartly::PublishError.new(response.body)
+      end
+
+      response
+    end
+
     def fetch_context_data
       begin
         promise = @http_client.get(@url, @query, @headers)
