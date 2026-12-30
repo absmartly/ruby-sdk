@@ -353,6 +353,74 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(context.pending_count).to eq(0)
     end
 
+    [0, 1, 2].each do |rejects|
+      it "gives a waiting goal a turn under sustained exposure traffic with #{rejects} retained rejections" do
+        accepted = []
+        expected = Array.new(rejects) { |i| "bad#{i}" }
+        limited = true
+        allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+          data = JSON.parse(args.last)
+          batch = %w[exposures goals].flat_map { |key| data.fetch(key, []).map { |item| item["name"] } }
+          server.put_status = limited && (batch.size > 1 || batch.first.start_with?("bad")) ? 413 : 200
+          accepted.concat(batch) if server.put_status == 200
+          put.call(*args)
+        end
+        expected.each { |name| context.track(name) }
+        context.publish if rejects.positive?
+        context.track("waiting")
+        expected << "waiting"
+        4.times do |round|
+          exposures = Array.new(63) { |i| "exp-#{round}-#{i}" }
+          exposures.each { |name| context.treatment(name) }
+          expected.concat(exposures)
+          before = puts_sent.size
+          context.publish
+          requests = puts_sent.drop(before).map { |body| JSON.parse(body) }
+          expect(requests.size).to be <= 33
+          if round.zero?
+            expect(requests.first.fetch("exposures").map { |item| item["name"] }).to eq(exposures)
+            expect(requests.first.dig("goals", 0, "name")).to eq("waiting")
+            expect(accepted).not_to include("waiting")
+          elsif round == 1 && rejects == 2
+            expect(requests.map { |data| data.fetch("goals").map { |item| item["name"] } }).to eq([%w[bad0 bad1], %w[bad0], %w[bad1]])
+          else
+            expect(accepted).to include("waiting")
+          end
+          expect(context.pending_count).to eq(expected.size - accepted.size)
+        end
+        limited = false
+        context.finalize
+        expect(accepted).to match_array(expected)
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
+    def accept_only_single_events
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        data = JSON.parse(args.last)
+        server.put_status = Array(data["exposures"]).size + Array(data["goals"]).size > 1 ? 413 : 200
+        put.call(*args)
+      end
+    end
+
+    it "returns to normal batching after the waiting goal gets a non-size error" do
+      context.track("waiting")
+      63.times { |i| context.treatment("exp-#{i}") }
+      accept_only_single_events
+      context.publish
+      before = puts_sent.size
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      server.put_status = 401
+      expect(context.publish).to be_a(Absmartly::PublishError)
+      expect(puts_sent.size).to eq(before + 1)
+      expect(JSON.parse(puts_sent.last)).not_to have_key("exposures")
+      server.put_status = 200
+      context.publish
+      expect(puts_sent.size).to eq(before + 2)
+      expect(JSON.parse(puts_sent.last).dig("goals", 0, "name")).to eq("waiting")
+      expect(context.pending_count).to eq(0)
+    end
+
     it "grows batches again when small goals follow two large ones" do
       2.times { |i| context.track("big#{i}", { payload: "x" * 600_000 }) }
       1000.times { |i| context.track(i.to_s) }
@@ -383,6 +451,31 @@ RSpec.describe "Local server integration (real HTTP)" do
         context.treatment(entry[:name])
       end
       context.set_attribute("city", "Faro")
+    end
+
+    it "sends one waiting goal separately without changing the switchback's served cluster" do
+      queue_switchbacks(1)
+      63.times { |i| context.treatment("exp-#{i}") }
+      %w[first second third].each { |name| context.track(name) }
+      accept_only_single_events
+      context.publish
+      before = puts_sent.size
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      server.put_status = 200
+      context.publish
+      requests = puts_sent.drop(before).map { |body| JSON.parse(body) }
+      expect(requests.size).to eq(3)
+      expect(requests.first.fetch("goals").map { |goal| goal["name"] }).to eq(["first"])
+      expect(requests.first).not_to have_key("exposures")
+      expect(requests.first.fetch("attributes").last["value"]).to eq("Faro")
+      expect(requests[1].fetch("goals").map { |goal| goal["name"] }).to eq(%w[second third])
+      expect(requests.last.dig("exposures", 0, "name")).to eq("exp_sb0")
+      expect(requests.last.fetch("attributes").last["value"]).to eq("city1")
+      context.treatment("new")
+      context.track("fourth")
+      context.publish
+      expect(puts_sent.size).to eq(before + 4)
+      expect(context.pending_count).to eq(0)
     end
 
     it "finishes closing when every separate switchback request is rejected" do

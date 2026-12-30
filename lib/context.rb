@@ -906,6 +906,15 @@ class Context
       # [request, its queued events], the events captured before the publisher
       # sees (and may change) the request.
       requests = []
+      resuming = batched && @goal_turn
+      if resuming && !batch_exposures.empty?
+        index = achievements.index { |goal| !@deferred_events&.key?(goal) }
+        if index
+          priority = achievements.delete_at(index)
+          requests << [publish_event(published_at, units, attributes, [], [priority]), [priority]]
+        end
+      end
+      @goal_turn = false unless priority
       unless batch_exposures.empty? && achievements.empty?
         requests << [publish_event(published_at, units, attributes, batch_exposures, achievements),
                      batch_exposures + achievements]
@@ -940,10 +949,14 @@ class Context
       each_publish_batch(requests, batched, switchback_exposures, sent) do |event, queued, metadata_too_large, reserved, wire|
         if remote_failure
           next :discard if drop_rejected && reserved && remaining <= reserved
-          return [remote_failure, remote_failure] if remaining.zero? && !drop_rejected
+          if remaining.zero? && !drop_rejected
+            @goal_turn = true
+            return [remote_failure, remote_failure]
+          end
 
           remaining -= 1 if remaining.positive?
         end
+        @goal_turn = false if priority && queued.first.equal?(priority)
         response = NO_RESPONSE
         failed = NO_RESPONSE
         # Set by publish_failed? in the expression that calls the response's
@@ -1017,6 +1030,7 @@ class Context
         if failed
           publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::ERROR, failure)
         else
+          remaining -= 1 if resuming && !remote_failure && remaining.positive?
           publish_notification(switchback_exposures, ContextEventLogger::EVENT_TYPE::PUBLISH, event)
           if rejected.positive?
             rejected = 0
