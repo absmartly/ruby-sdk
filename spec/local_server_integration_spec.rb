@@ -198,6 +198,21 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(context.pending_count).to eq(4)
     end
 
+    it "releases rejected events when a replacement serializer delivers the queue" do
+      context.treatment("missing")
+      context.track("goal")
+      server.put_status = 413
+      context.publish
+      expect(context.pending_count).to eq(2)
+      expect(context.instance_variable_get(:@deferred_events).size).to eq(2)
+
+      sdk.client.serializer = Class.new(DefaultContextEventSerializer).new
+      server.put_status = 200
+      context.publish
+      expect(context.pending_count).to eq(0)
+      expect(context.instance_variable_get(:@deferred_events)).to be_empty
+    end
+
     it "publishes fresh goals before retrying two adjacent permanent rejections" do
       %w[bad1 bad2 good1 good2].each { |goal| context.track(goal) }
       allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|

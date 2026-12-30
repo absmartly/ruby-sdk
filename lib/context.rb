@@ -812,10 +812,15 @@ class Context
     # already gone and the new queue holds only newer events).
     def remove_published((exposures, exposure_count, achievements, achievement_count))
       @queue_mutex.synchronize do
-        @exposures.shift(exposure_count) if @exposures.equal?(exposures)
-        @achievements.shift(achievement_count) if @achievements.equal?(achievements)
+        remove_prefix(exposures, exposure_count) if @exposures.equal?(exposures)
+        remove_prefix(achievements, achievement_count) if @achievements.equal?(achievements)
         @pending_count = @exposures.size + @achievements.size
       end
+    end
+
+    def remove_prefix(queue, count)
+      removed = queue.shift(count)
+      removed.each { |item| @deferred_events.delete(item) } if @deferred_events
     end
 
     # Removes one delivered (or, for close, dropped) request's queued events;
