@@ -160,10 +160,15 @@ RSpec.describe "Local server integration (real HTTP)" do
 
     it "keeps a locally oversized goal pending while delivering later goals" do
       context.track("huge", { payload: "x" * (10 * 1024 * 1024) })
+      2.times do |i|
+        context.track("valid#{i}")
+        expect(context.publish).to have_attributes(local: true)
+        expect(context.pending_count).to eq(1)
+      end
       context.track("next")
-      expect { context.finalize }.to raise_error(Absmartly::PublishError)
+      expect { context.finalize }.to raise_error(Client::PublishTooLarge)
       expect(context.pending_count).to eq(1)
-      expect(names).to eq([["next"]])
+      expect(names).to eq([["valid0"], ["valid1"], ["next"]])
     end
 
     it "splits a 413 and keeps only unconfirmed and concurrently tracked goals after a later 401" do
@@ -434,6 +439,35 @@ RSpec.describe "Local server integration (real HTTP)" do
       end
     end
 
+    [200, 401].each do |status|
+      it "keeps a waiting goal's turn only if the goals-only publish failed (HTTP #{status})" do
+        14.times { |i| context.treatment("exp-#{i}") }
+        goals = Array.new(19) { |i| "goal-#{i}" }
+        goals.each { |name| context.track(name) }
+        accept_only_single_events
+        expect(context.publish).to be_a(Client::PublishTooLarge)
+        expect(puts_sent.size).to eq(33)
+        expect(context.pending_count).to eq(goals.size)
+
+        allow(sdk.client.http_client).to receive(:put).and_call_original
+        server.put_status = status
+        context.publish
+        expect(JSON.parse(puts_sent.last).fetch("goals").map { |goal| goal["name"] }).to eq(goals)
+        expect(JSON.parse(puts_sent.last)).not_to have_key("exposures")
+        context.treatment("new")
+        context.track("last")
+        server.put_status = 200
+        before = puts_sent.size
+        context.publish
+        batches = puts_sent.drop(before).map do |body|
+          data = JSON.parse(body)
+          %w[exposures goals].flat_map { |key| data.fetch(key, []).map { |item| item["name"] } }
+        end
+        expect(batches).to eq(status == 200 ? [%w[new last]] : [[goals.first], ["new", *goals.drop(1), "last"]])
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
     it "returns to normal batching after the waiting goal gets a non-size error" do
       context.track("waiting")
       63.times { |i| context.treatment("exp-#{i}") }
@@ -507,6 +541,32 @@ RSpec.describe "Local server integration (real HTTP)" do
       context.publish
       expect(puts_sent.size).to eq(before + 4)
       expect(context.pending_count).to eq(0)
+    end
+
+    it "keeps all 32 recovery attempts on close after a priority goal" do
+      queue_switchbacks(1)
+      exposures = Array.new(70) { |i| "exp-#{i}" }
+      exposures.each { |name| context.treatment(name) }
+      context.track("waiting")
+      accepted = []
+      limit = 1
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        data = JSON.parse(args.last)
+        batch = %w[exposures goals].flat_map { |key| data.fetch(key, []).map { |item| item["name"] } }
+        server.put_status = batch.size > limit ? 413 : 200
+        accepted.concat(batch) if server.put_status == 200
+        put.call(*args)
+      end
+      expect(context.publish).to be_a(Client::PublishTooLarge)
+      expect(context.pending_count).to eq(59)
+      before = puts_sent.size
+      limit = 4
+      context.close
+      expect(JSON.parse(puts_sent[before]).dig("goals", 0, "name")).to eq("waiting")
+      expect(accepted).to match_array(exposures + %w[waiting exp_sb0])
+      expect(puts_sent.size - before).to eq(34)
+      expect(context.pending_count).to eq(0)
+      expect(context.closed?).to be(true)
     end
 
     it "finishes closing when every separate switchback request is rejected" do
