@@ -236,6 +236,64 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(context.pending_count).to eq(2)
     end
 
+    it "uses the original serialized properties when splitting a rejected batch" do
+      payload = Object.new
+      calls = 0
+      payload.define_singleton_method(:to_json) do |*args|
+        calls += 1
+        (calls == 1 ? %w[created verified] : []).to_json(*args)
+      end
+      context.track("first", { payload: payload })
+      context.track("second")
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = JSON.parse(args.last).fetch("goals").size > 1 ? 413 : 200
+        put.call(*args)
+      end
+      context.publish
+      expect(puts_sent.take(2).map { |body| JSON.parse(body).dig("goals", 0, "properties", "payload") }).to eq([%w[created verified]] * 2)
+      expect(calls).to eq(1)
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "retries a recovered goal despite two rejected exposures" do
+      server.put_status = 413
+      context.track("goal")
+      context.publish
+      context.treatment("bad1")
+      context.treatment("bad2")
+      context.publish
+      expect(context.pending_count).to eq(3)
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.include?('"exposures"') ? 413 : 200
+        put.call(*args)
+      end
+      context.publish
+      expect(context.pending_count).to eq(2)
+      expect(JSON.parse(puts_sent[4]).dig("goals", 0, "name")).to eq("goal")
+    end
+
+    it "gives recovered and fresh goals turns under continued rejections" do
+      server.put_status = 413
+      context.track("recovered")
+      context.publish
+      delivered = []
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        batch = JSON.parse(args.last).fetch("goals").map { |goal| goal.fetch("name") }
+        server.put_status = batch.any? { |name| name.start_with?("bad") } ? 413 : 200
+        delivered.concat(batch) if server.put_status == 200
+        put.call(*args)
+      end
+      6.times do |i|
+        context.track("fresh#{i}")
+        context.track("bad#{i}a")
+        context.track("bad#{i}b")
+        context.publish
+      end
+      expect(delivered).to include("recovered", "fresh0", "fresh1", "fresh2")
+      expect(delivered.uniq).to eq(delivered)
+      expect(context.pending_count).to eq(19 - delivered.size)
+    end
+
     it "retries previously rejected goals after the server limit recovers" do
       limit = 100
       allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
@@ -280,32 +338,53 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(puts_sent.size).to be < 30
     end
 
+    def queue_switchbacks(count)
+      fixed = 1_767_225_600_010
+      experiment = {
+        unitType: "user_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
+        variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
+        trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "web" }],
+        randomizationType: "switchback", switchbackClusters: { user_id: "city" },
+        switchbackStartAt: fixed - 10, switchbackPeriodMs: 3_600_000
+      }
+      experiments = Array.new(count) { |i| experiment.merge(id: i + 1, name: "exp_sb#{i}") }
+      server.context_body = JSON.generate(experiments: experiments)
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond).and_return(fixed)
+      experiments.each do |entry|
+        context.set_attribute("city", "city#{entry[:id]}")
+        context.treatment(entry[:name])
+      end
+      context.set_attribute("city", "Faro")
+    end
+
+    it "attempts every independent switchback request on close after a rejected goal" do
+      queue_switchbacks(40)
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.include?('"goals"') ? 413 : 200
+        put.call(*args)
+      end
+      context.track("rejected")
+      context.close
+      expect(context.closed?).to be(true)
+      exposures = puts_sent.filter_map { |body| JSON.parse(body).dig("exposures", 0, "name") }
+      expect(exposures).to eq(Array.new(40) { |i| "exp_sb#{i}" })
+    end
+
     { rejection: 0, attempt: 1 }.each do |reason, max_goals|
       it "delivers a separate switchback exposure when close reaches the #{reason} limit" do
-        fixed = 1_767_225_600_010
-        server.context_body = JSON.generate(experiments: [{
-          id: 1, name: "exp_sb", unitType: "user_id", iteration: 1, seedHi: -5, seedLo: -7, split: [0.5, 0.5],
-          variants: [{ name: "A", config: nil }, { name: "B", config: nil }], trafficSeedHi: 1, trafficSeedLo: 2,
-          trafficSplit: [0.0, 1.0], fullOnVariant: 0, applications: [{ name: "web" }],
-          randomizationType: "switchback", switchbackClusters: { user_id: "city" },
-          switchbackStartAt: fixed - 10, switchbackPeriodMs: 3_600_000
-        }])
-        allow(Process).to receive(:clock_gettime).and_call_original
-        allow(Process).to receive(:clock_gettime).with(Process::CLOCK_REALTIME, :millisecond).and_return(fixed)
+        queue_switchbacks(1)
         allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
           goals = JSON.parse(args.last).fetch("goals", [])
           server.put_status = goals.size > max_goals ? 413 : 200
           put.call(*args)
         end
-        context.set_attribute("city", "Lisboa")
-        context.treatment("exp_sb")
-        context.set_attribute("city", "Faro")
         100.times { |i| context.track(i.to_s) }
         context.close
         expect(context.closed?).to be(true)
         expect(puts_sent.size).to be <= 33
         expect(puts_sent.size).to eq(33) if max_goals == 1
-        expect(JSON.parse(puts_sent.last).dig("exposures", 0, "name")).to eq("exp_sb")
+        expect(JSON.parse(puts_sent.last).dig("exposures", 0, "name")).to eq("exp_sb0")
       end
     end
 
@@ -321,6 +400,51 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(context.closed?).to be(true)
       expect(context.pending_count).to eq(0)
       expect(puts_sent.size).to be <= 33
+    end
+
+    it "stamps every request at send time when a split takes several seconds" do
+      start = 1_767_225_600_010
+      now = start
+      allow(context).to receive(:now_millis) { now }
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = now == start ? 413 : 200
+        now += 1000
+        put.call(*args)
+      end
+      context.track("first")
+      context.track("second")
+      context.publish
+      expect(puts_sent.map { |body| JSON.parse(body).fetch("publishedAt") }).to eq([start, start + 1000, start + 2000])
+    end
+
+    it "combines previously rejected rounds after recovery" do
+      allow(sdk.client.http_client).to receive(:put).and_return(Faraday::Response.new(status: 413, body: "collector rejected"))
+      100.times do |i|
+        context.track(i.to_s)
+        context.publish
+      end
+      expect(context.pending_count).to eq(100)
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      context.publish
+      expect(names.size).to be <= 3
+      expect(names.flatten).to match_array((0...100).map(&:to_s))
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "closes within the same retry budget even after many rounds of rejections" do
+      attempts = 0
+      allow(sdk.client.http_client).to receive(:put) do
+        attempts += 1
+        Faraday::Response.new(status: 413, body: "collector rejected")
+      end
+      160.times { |i| context.track(i.to_s) }
+      80.times { context.publish }
+      expect(context.pending_count).to eq(160)
+      attempts = 0
+      context.close
+      expect(attempts).to be <= 33
+      expect(context.closed?).to be(true)
+      expect(context.pending_count).to eq(0)
     end
 
     it "allows a custom publisher to forward a multi-goal request above the target" do

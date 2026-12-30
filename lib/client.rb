@@ -105,8 +105,7 @@ class Client
     send_publish(@serializer.serialize(event), false)
   end
 
-  def publish_batch(event)
-    content = @serializer.serialize(event)
+  def publish_batch(event, content)
     count = Array(event.exposures).size + Array(event.goals).size
     limit = count == 1 ? DefaultContextEventSerializer::MAX_BYTES : DefaultContextEventSerializer::TARGET_BYTES
     return PublishTooLarge.new("Publish event exceeds the collector size limit", true) if content.bytesize > limit

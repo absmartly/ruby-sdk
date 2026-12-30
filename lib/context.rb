@@ -932,12 +932,12 @@ class Context
       remote_failure = nil
       remaining = 32
       @publish_round = (@publish_round || 0) + 1 if batched
-      each_publish_batch(requests, batched, switchback_exposures, sent) do |event, queued, metadata_too_large, reserved|
+      each_publish_batch(requests, batched, switchback_exposures, sent) do |event, queued, metadata_too_large, reserved, wire|
         if remote_failure
           next :discard if drop_rejected && reserved && remaining <= reserved
-          return [remote_failure, drop_rejected ? nil : remote_failure] if remaining.zero?
+          return [remote_failure, remote_failure] if remaining.zero? && !drop_rejected
 
-          remaining -= 1
+          remaining -= 1 if remaining.positive?
         end
         response = NO_RESPONSE
         failed = NO_RESPONSE
@@ -951,7 +951,7 @@ class Context
             response = if metadata_too_large
               Client::PublishTooLarge.new("Publish metadata exceeds the collector size limit", true)
             elsif batched
-              @event_handler.client.publish_batch(event)
+              @event_handler.client.publish_batch(event, wire)
             else
               @event_handler.publish(self, event)
             end
@@ -1040,12 +1040,17 @@ class Context
     end
 
     def ordered_events(requests)
-      return requests.map(&:first) if @deferred_events.nil? || @deferred_events.empty?
+      if @deferred_events.nil? || @deferred_events.empty?
+        @retry_first = false
+        return requests.map(&:first)
+      end
 
+      oldest = @deferred_events.values.min
+      priority = ->(item) { [@deferred_events.fetch(item, 0), oldest + 1].min }
       groups = Hash.new { |hash, round| hash[round] = [] }
       requests.each do |event, _|
-        exposures = Array(event.exposures).group_by { |item| @deferred_events.fetch(item, 0) }
-        goals = Array(event.goals).group_by { |item| @deferred_events.fetch(item, 0) }
+        exposures = Array(event.exposures).group_by(&priority)
+        goals = Array(event.goals).group_by(&priority)
         (exposures.keys | goals.keys).each do |round|
           group = event.dup
           group.exposures = exposures[round]
@@ -1053,7 +1058,11 @@ class Context
           groups[round] << group
         end
       end
-      groups.keys.sort.flat_map { |round| groups[round] }
+      rounds = groups.keys.sort
+      mixed = rounds.first == 0 && rounds.size > 1
+      rounds[0], rounds[1] = rounds[1], rounds[0] if mixed && @retry_first
+      @retry_first = mixed && !@retry_first
+      rounds.flat_map { |round| groups[round] }
     end
 
     def each_publish_batch(requests, batched, switchbacks, sent)
@@ -1066,14 +1075,15 @@ class Context
       groups = ordered_events(requests)
       groups.each_with_index do |event, index|
         reserved = nil
-        @event_handler.client.serializer.each_batch(event) do |batch, metadata_too_large|
+        @event_handler.client.serializer.each_batch(event, method(:now_millis)) do |batch, metadata_too_large, wire|
           planning = false
-          action = yield batch, Array(batch.exposures) + Array(batch.goals), metadata_too_large, reserved
+          action = yield batch, Array(batch.exposures) + Array(batch.goals), metadata_too_large, reserved, wire
           if action == :discard
             members = Array(event.exposures) + Array(event.goals)
             Thread.handle_interrupt(DEFER_INTERRUPTS) { remove_delivered(sent, members) }
             failure = Absmartly::PublishError.new("Dropped the remaining publish snapshot after repeated collector rejections")
             publish_notification(switchbacks, ContextEventLogger::EVENT_TYPE::ERROR, failure)
+            planning = true
             break
           end
           reserved = groups.size - index - 1
