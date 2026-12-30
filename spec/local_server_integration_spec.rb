@@ -522,16 +522,35 @@ RSpec.describe "Local server integration (real HTTP)" do
       expect(context.pending_count).to eq(1)
     end
 
+    it "returns a remote PublishTooLarge on publish and raises it on finalize" do
+      server.put_status = 413
+      context.track("rejected")
+      error = context.publish
+      expect(error).to be_an_instance_of(Client::PublishTooLarge)
+      expect(error.local).to be(false)
+      expect { context.finalize }.to raise_error(Client::PublishTooLarge) do |failure|
+        expect(failure.local).to be(false)
+      end
+      expect(context.pending_count).to eq(1)
+      expect(names).to eq([%w[rejected], %w[rejected]])
+    end
+
     it "ignores a logger timeout after ordinary delivery and close" do
+      timeouts = []
       sdk.context_event_logger = Class.new(ContextEventLogger) do
-        def handle_event(event, data)
-          raise Timeout::Error if event == ContextEventLogger::EVENT_TYPE::PUBLISH
+        define_method(:handle_event) do |event, data|
+          next unless event == ContextEventLogger::EVENT_TYPE::PUBLISH
+
+          timeouts << data.goals.map(&:name)
+          raise Timeout::Error
         end
       end.new
       context.track("a")
       context.publish
+      expect(timeouts).to eq([%w[a]])
       context.track("b")
       context.close
+      expect(timeouts).to eq([%w[a], %w[b]])
       expect(context.closed?).to be(true)
       expect(names).to eq([%w[a], %w[b]])
     end
