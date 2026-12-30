@@ -732,7 +732,8 @@ class Context
           end
 
           event = nil
-          if switchback_exposures.nil?
+          batched = default_publisher?
+          if switchback_exposures.nil? && !batched
             event = publish_event(now_millis, @units, @attributes, exposures, achievements)
             # Like the JavaScript SDK, the publish event is logged once the batch is
             # delivered; a failed delivery logs an error event instead.
@@ -744,15 +745,15 @@ class Context
             end
           else
             response, failure = publish_with_switchbacks(exposures, achievements, switchback_exposures, sent,
-                                                         drop_rejected)
+                                                         drop_rejected, batched)
           end
 
-          if switchback_exposures && failure
+          if event.nil? && failure
             # Rejected, already classified (once) by the helper; its events stay
             # queued. A caller's deadline in the logger reaches the caller.
             notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
             sealing ? [response, true, failure] : response
-          elsif switchback_exposures.nil? && (failed = publish_failed?(response))
+          elsif event && (failed = publish_failed?(response))
             failure = publish_failure(response, failed)
             log_error(failure)
             remove_published(sent) if drop_rejected
@@ -884,7 +885,7 @@ class Context
     # nil unless a rejected request stopped the call. An exposure whose served
     # cluster can't be rebuilt is dropped and logged, never sent with another
     # cluster.
-    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected = false)
+    def publish_with_switchbacks(exposures, achievements, switchback_exposures, sent, drop_rejected, batched)
       published_at = now_millis
       response = nil
       # The batch body is the one the exposures are checked against, so a
@@ -893,7 +894,7 @@ class Context
       # Java and JavaScript SDKs publish them.
       units = @units.dup
       attributes = @attributes.dup
-      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes)
+      separate = separate_switchback_exposures(exposures, switchback_exposures, units, attributes) if switchback_exposures
       batch_exposures = separate.nil? ? exposures : exposures.reject { |exposure| separate.key?(exposure) }
       # [request, its queued events], the events captured before the publisher
       # sees (and may change) the request.
@@ -923,14 +924,16 @@ class Context
       end
       # Nothing else to send; the dropped exposures are already dequeued.
       return [nil, nil] if requests.empty?
-
-      requests.each do |event, queued|
+      rejected = 0
+      oversized = nil
+      each_publish_batch(requests, batched) do |event, queued|
         response = NO_RESPONSE
         failed = NO_RESPONSE
         # Set by publish_failed? in the expression that calls the response's
         # own success? or exception, so it is true only once one of them ran.
         inspection = [false]
         recorded = false
+        split = false
         begin
           begin
             response = @event_handler.publish(self, event)
@@ -942,10 +945,11 @@ class Context
           # raise leaves this request unclassified, not checked a second time.
           # The verdict is recorded in the statement that classifies, so a
           # cancellation right after it still has it for the ensure to apply.
+          split = batched && response.is_a?(Client::PublishTooLarge) && queued.size > 1
           failed = publish_failed?(response, inspection)
           failure = publish_failure(response, failed) if failed
           Thread.handle_interrupt(DEFER_INTERRUPTS) do
-            remove_delivered(sent, queued) if !failed || drop_rejected
+            remove_delivered(sent, queued) if !failed || (drop_rejected && !split)
             recorded = true
           end
         ensure
@@ -955,9 +959,19 @@ class Context
           failed = publish_failed?(response, inspection) unless response.equal?(NO_RESPONSE) || inspection[0]
           unless recorded || failed.equal?(NO_RESPONSE)
             Thread.handle_interrupt(DEFER_INTERRUPTS) do
-              remove_delivered(sent, queued) if !failed || drop_rejected
+              remove_delivered(sent, queued) if !failed || (drop_rejected && !split)
             end
           end
+        end
+        next :split if split
+
+        if batched && response.is_a?(Client::PublishTooLarge)
+          oversized = response unless drop_rejected
+          notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, response) if drop_rejected
+          rejected += 1 unless response.local
+          return [response, oversized] if rejected >= 2
+
+          next
         end
         return [response, failure] if failed && !drop_rejected
 
@@ -969,9 +983,35 @@ class Context
           notify_delivery(ContextEventLogger::EVENT_TYPE::ERROR, failure)
         else
           notify_delivery(ContextEventLogger::EVENT_TYPE::PUBLISH, event)
+          if rejected.positive?
+            rejected = 0
+            next :reset
+          end
+        end
+        nil
+      end
+      [oversized || response, oversized]
+    end
+
+    def default_publisher?
+      return false unless defined?(Client) && defined?(DefaultContextEventHandler)
+      return false unless @event_handler.instance_of?(DefaultContextEventHandler) && @event_handler.method(:publish).owner == DefaultContextEventHandler
+
+      client = @event_handler.client
+      client.instance_of?(Client) && client.method(:publish).owner == Client &&
+        client.serializer.instance_of?(DefaultContextEventSerializer) && client.serializer.method(:serialize).owner == DefaultContextEventSerializer
+    end
+
+    def each_publish_batch(requests, batched)
+      requests.each do |event, queued|
+        if batched
+          @event_handler.client.serializer.each_batch(event) do |batch|
+            yield batch, Array(batch.exposures) + Array(batch.goals)
+          end
+        else
+          yield event, queued
         end
       end
-      [response, nil]
     end
 
     # A switchback publish's notification (a delivered or rejected request, a

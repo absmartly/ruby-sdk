@@ -86,6 +86,119 @@ RSpec.describe "Local server integration (real HTTP)" do
 
   after { server.stop }
 
+  describe "bounded publishing" do
+    let(:sdk) { ABSmartly.new(server.base_url, api_key: "test", application: "web", environment: "dev") }
+    let(:context) do
+      config = ContextConfig.create.set_unit("user_id", "1").set_unit("session", "2")
+      sdk.create_context(config)
+    end
+
+    def puts_sent
+      server.requests.select { |r| r[:method] == "PUT" }.map { |r| r[:body] }
+    end
+
+    def names
+      puts_sent.map { |body| JSON.parse(body).fetch("goals").map { |goal| goal.fetch("name") } }
+    end
+
+    it "drains the retained queue after an outage in UTF-8 byte bounded requests" do
+      server.put_status = 401
+      properties = { payload: "世界" * 610_000 }
+      %w[a b].each do |goal|
+        context.track(goal, properties)
+        context.publish
+      end
+      expect(context.pending_count).to eq(2)
+      server.put_status = 200
+      context.track("c", properties)
+      context.publish
+      expect(names).to eq([%w[a], %w[a b], %w[a b], %w[c]])
+      expect(puts_sent.map(&:bytesize).max).to be <= 9 * 1024 * 1024
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "accounts for unit fanout and sends an indivisible goal between 9 and 10 MiB" do
+      4501.times { |i| context.track(i.to_s) }
+      context.track("large", { payload: "x" * (9 * 1024 * 1024) })
+      context.publish
+      expect(names.map(&:size)).to eq([4500, 1, 1])
+      expect(names.flatten).to eq((0..4500).map(&:to_s) + ["large"])
+      expect(puts_sent.last.bytesize).to be_between(9 * 1024 * 1024, 10 * 1024 * 1024)
+    end
+
+    it "accepts the exact target for two goals and the hard limit for one" do
+      [2, 1].each do |count|
+        limit = (count == 2 ? 9 : 10) * 1024 * 1024
+        count.times { context.track("same", { payload: "" }) }
+        context.publish
+        room = limit - puts_sent.last.bytesize
+        context.track("same", { payload: "x" * room })
+        context.track("same", { payload: "" }) if count == 2
+        context.publish
+        expect(puts_sent.last.bytesize).to eq(limit)
+        expect(context.pending_count).to eq(0)
+      end
+    end
+
+    it "retains an exposure rejected separately from its goal" do
+      context.treatment("missing")
+      context.track("goal")
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.include?('"exposures"') ? 413 : 200
+        put.call(*args)
+      end
+      context.publish
+      expect(context.pending_count).to eq(1)
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      server.put_status = 200
+      context.publish
+      expect(puts_sent.map do |body|
+        data = JSON.parse(body)
+        %w[exposures goals].flat_map { |key| data.fetch(key, []).map { |event| event["name"] } }
+      end).to eq([%w[missing goal], %w[missing], %w[goal], %w[missing]])
+    end
+
+    it "keeps a locally oversized goal pending while delivering later goals" do
+      context.track("huge", { payload: "x" * (10 * 1024 * 1024) })
+      context.track("next")
+      expect { context.finalize }.to raise_error(Absmartly::PublishError)
+      expect(context.pending_count).to eq(1)
+      expect(names).to eq([["next"]])
+    end
+
+    it "splits a 413 and keeps only unconfirmed and concurrently tracked goals after a later 401" do
+      %w[a b c d].each { |goal| context.track(goal) }
+      statuses = [413, 200, 401, 200]
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = statuses.shift
+        Thread.new { context.track("late") }.join if server.put_status == 401
+        put.call(*args)
+      end
+      expect(context.publish).to be_a(Absmartly::PublishError)
+      expect(context.pending_count).to eq(3)
+      context.publish
+      expect(names).to eq([%w[a b c d], %w[a b], %w[c d], %w[c d late]])
+      expect(context.pending_count).to eq(0)
+    end
+
+    it "advances past an individual rejection and stops after two consecutive rejections" do
+      %w[a b].each { |goal| context.track(goal) }
+      allow(sdk.client.http_client).to receive(:put).and_wrap_original do |put, *args|
+        server.put_status = args.last.include?('"name":"a"') ? 413 : 200
+        put.call(*args)
+      end
+      expect(context.publish).to be_a(Absmartly::PublishError)
+      expect(context.pending_count).to eq(1)
+      expect(names).to eq([%w[a b], %w[a], %w[b]])
+      allow(sdk.client.http_client).to receive(:put).and_call_original
+      server.put_status = 413
+      %w[c d e].each { |goal| context.track(goal) }
+      context.publish
+      expect(names.drop(3)).to eq([%w[a c d e], %w[a c], %w[a], %w[c]])
+      expect(context.pending_count).to eq(4)
+    end
+  end
+
   # A configured application version reaches the wire on both requests.
   it "sends a configured X-Application-Version on the real GET and PUT" do
     sdk = ABSmartly.new(server.base_url, api_key: "test-api-key", application: "website", environment: "dev",
